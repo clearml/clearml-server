@@ -77,6 +77,14 @@ if not max_deletions_in_flight or max_deletions_in_flight <= 0:
 max_records_per_drain = conf.get("max_records_per_drain", 100)
 if not max_records_per_drain or max_records_per_drain <= 0:
     max_records_per_drain = 100
+# 0 or less disables the bypass of the ceiling, every deletion is then counted
+small_deletion_max_events = conf.get("small_deletion_max_events", 50000) or 0
+max_small_deletions_in_flight = conf.get("max_small_deletions_in_flight", 20)
+if not max_small_deletions_in_flight or max_small_deletions_in_flight <= 0:
+    max_small_deletions_in_flight = 20
+# what start_events_deletion started, the ceiling it counts against
+LARGE_DELETION = "large"
+SMALL_DELETION = "small"
 # how long the loop sleeps when it has nothing to do and no watched deletion is due sooner
 idle_sleep = timedelta(seconds=10)
 # shorter than this the polls of a few deletions would add up to a steady load on ES
@@ -813,21 +821,46 @@ def es_task_checked_stamp(started: Optional[datetime], now: datetime) -> datetim
     return now - es_task_poll_interval + es_task_poll_wait(started, now)
 
 
-def start_events_deletion(record: TaskEventsToDelete) -> bool:
+def is_small_deletion(events: Optional[int]) -> bool:
     """
-    Collect the event urls, schedule them for deletion and only then hand the events
-    deletion to ES, without waiting for it. Returns whether ES is now running a deletion
-    for this record.
+    Whether a deletion of this many events runs outside the in flight ceiling. A
+    deletion whose size is not known, such as one started by the previous version, is
+    taken to be a large one
+    """
+    return (
+        small_deletion_max_events > 0
+        and events is not None
+        and events < small_deletion_max_events
+    )
+
+
+def start_events_deletion(
+    record: TaskEventsToDelete, at_ceiling: bool = False, small_at_ceiling: bool = False
+) -> Optional[str]:
+    """
+    Count the events to delete, collect the event urls, schedule them for deletion and
+    only then hand the events deletion to ES, without waiting for it. Returns the
+    ceiling that the deletion ES is now running for this record counts against,
+    LARGE_DELETION or SMALL_DELETION, or None when nothing was started.
+
+    The count comes first. A record with nothing to delete is finished here without
+    an ES task. A small deletion, see small_deletion_max_events, runs under a ceiling of
+    its own, max_small_deletions_in_flight, so that a few long deletions holding every place
+    under max_deletions_in_flight do not keep the short ones, such as the one of a task
+    reset, waiting for hours. When the ceiling of its size is reached ('at_ceiling' for
+    the large ones, 'small_at_ceiling' for the small ones) the deletion is not started
+    but given back: unchanged but for the count, which keeps it out of the selection
+    until a place under that ceiling is free, and without a retry consumed.
 
     The urls are collected only for a record queued by a caller that asked for the
     external artifacts deletion; a record queued only because the batch was too large
     to delete inline has collect_urls unset and goes straight to the deletion. The
-    order is deliberate: the urls live in the events, so they are made durable before the events
-    are gone. The other way round, a worker killed in between - or a failure in
-    schedule_for_delete - leaves a record that on its next pass collects from an index
-    whose events are already deleted, finds nothing, and the files are never removed.
-    schedule_for_delete is idempotent per url, so scheduling the same ones again costs
-    nothing.
+    order is deliberate: the urls live in the events, so they are made durable before
+    the events are gone. The other way round, a worker killed in between - or a failure
+    in schedule_for_delete - leaves a record that on its next pass collects from an
+    index whose events are already deleted, finds nothing, and the files are never
+    removed. schedule_for_delete is idempotent per url, so scheduling the same ones
+    again costs nothing.
 
     The claim is renewed once the url collection returns, so that the deletion phase
     does not inherit a lease that the two unbounded scrolls have already spent. It is
@@ -851,6 +884,31 @@ def start_events_deletion(record: TaskEventsToDelete) -> bool:
             f"{len(existing)} existing entities and all the events of "
             f"{len(gone)} deleted ones"
         )
+
+    # the urls live in the events, so a record with no events has no urls either
+    events = event_bll.count_task_events_to_delete(
+        record.company, record.entity_ids, cutoff
+    )
+    if not events:
+        # nothing to delete, or the indices do not exist: finished in this pass without
+        # an ES task, so it never takes a place under the in flight ceiling
+        record.delete()
+        log.info(f"No events to delete for entity_ids: {record.entity_ids}")
+        return None
+
+    small = is_small_deletion(events)
+    if small_at_ceiling if small else at_ceiling:
+        record.update(
+            es_task_events=events,
+            status=TaskEventsDeleteStatus.created,
+            unset__processing_since=1,
+        )
+        ceiling = max_small_deletions_in_flight if small else max_deletions_in_flight
+        log.info(
+            f"Events deletion of {events} events for entity_ids {record.entity_ids} "
+            f"waits for a place among the {ceiling} running ones"
+        )
+        return None
 
     if record.collect_urls and not record.urls_scheduled:
         event_urls = collect_event_urls(record.company, record.entity_ids, cutoff)
@@ -902,6 +960,7 @@ def start_events_deletion(record: TaskEventsToDelete) -> bool:
                 es_task_ids=op_ids,
                 es_task_started=now,
                 es_task_checked=es_task_checked_stamp(now, now),
+                es_task_events=events,
                 es_task_incomplete=True,
                 unset__es_task_progress=1,
                 unset__es_task_progressed=1,
@@ -909,11 +968,10 @@ def start_events_deletion(record: TaskEventsToDelete) -> bool:
         raise
 
     if not op_ids:
-        # nothing to delete, or the indices do not exist: finished in this pass without
-        # an ES task, so it never takes a place under the in flight ceiling
+        # the indices were removed since the count
         record.delete()
         log.info(f"No events to delete for entity_ids: {record.entity_ids}")
-        return False
+        return None
 
     # persisted immediately: from here on the record owns those ES tasks, and a worker
     # picking it up again polls them instead of starting the deletion a second time.
@@ -924,6 +982,7 @@ def start_events_deletion(record: TaskEventsToDelete) -> bool:
         es_task_ids=op_ids,
         es_task_started=now,
         es_task_checked=es_task_checked_stamp(now, now),
+        es_task_events=events,
         # the new ES tasks count from zero, so a mark left by a previous round would read
         # as a stall until the deletion climbed past it
         unset__es_task_progress=1,
@@ -933,10 +992,10 @@ def start_events_deletion(record: TaskEventsToDelete) -> bool:
         unset__processing_since=1,
     )
     log.info(
-        f"Events deletion for entity_ids {record.entity_ids} handed to ES as "
-        f"{op_ids}, waiting for it to finish"
+        f"Events deletion of {events} events for entity_ids {record.entity_ids} handed "
+        f"to ES as {op_ids}, waiting for it to finish"
     )
-    return True
+    return SMALL_DELETION if small else LARGE_DELETION
 
 
 def retry_events_deletion(
@@ -1230,15 +1289,45 @@ def poll_events_deletion(
     log.info(f"Events deletion finished for entity_ids: {record.entity_ids}")
 
 
-def events_deletions_in_flight_query() -> Q:
+def events_deletions_watched_query() -> Q:
     """
-    The records counted against the in flight ceiling, see
-    count_events_deletions_in_flight. One definition, so that the selection narrowed at
-    the ceiling and the count cannot drift apart
+    The records that hold ES tasks and are still being watched, small and large
     """
     return Q(status__ne=TaskEventsDeleteStatus.failed) & Q(
         es_task_started__exists=True
     )
+
+
+def events_deletions_in_flight_query() -> Q:
+    """
+    The records counted against the in flight ceiling, see
+    count_events_deletions_in_flight: the watched ones that are not small. One
+    definition, so that the counts the drain works with cannot drift apart
+    """
+    query = events_deletions_watched_query()
+    if small_deletion_max_events > 0:
+        query &= Q(es_task_events__exists=False) | Q(
+            es_task_events__gte=small_deletion_max_events
+        )
+    return query
+
+
+def small_events_deletions_in_flight_query() -> Q:
+    """
+    The records counted against max_small_deletions_in_flight: the watched ones that are
+    small. Nothing when the small deletions are not told apart
+    """
+    if small_deletion_max_events <= 0:
+        return Q(id__in=[])
+    return events_deletions_watched_query() & Q(
+        es_task_events__lt=small_deletion_max_events
+    )
+
+
+def count_small_events_deletions_in_flight() -> int:
+    if small_deletion_max_events <= 0:
+        return 0
+    return TaskEventsToDelete.objects(small_events_deletions_in_flight_query()).count()
 
 
 def count_events_deletions_in_flight() -> int:
@@ -1246,36 +1335,47 @@ def count_events_deletions_in_flight() -> int:
     The deletions that ES is running for us right now: the records that hold ES tasks and
     are still being watched.
 
-    The failed ones are deliberately left out. Nothing polls them any more, so counting
+    The small ones are left out, they run under a ceiling of their own, see
+    count_small_events_deletions_in_flight. The failed ones are
+    deliberately left out too. Nothing polls them any more, so counting
     them would let a handful of give-ups - which keep their ids on purpose, so that an
     operator can look them up - wedge the queue for good.
 
     Asked about es_task_started rather than about the ids themselves: the two are written
     and cleared together everywhere, and a scalar exists check is something an index can
     serve, which "the list has a first element" is not. The sparse index on the field
-    holds only the records that are in flight, so this reads a handful of entries rather
-    than scanning the backlog
+    holds only the records with ES tasks, so this reads a handful of entries rather than
+    scanning the backlog
     """
     return TaskEventsToDelete.objects(events_deletions_in_flight_query()).count()
 
 
-def events_deletions_in_flight_and_next_due() -> Tuple[int, Optional[datetime]]:
+def events_deletions_in_flight_and_next_due() -> Tuple[int, int, Optional[datetime]]:
     """
-    The same count as count_events_deletions_in_flight and, from the same read, the
-    earliest time one of those deletions is due to be asked about again, so that an idle
-    loop can sleep until then rather than for its fixed interval. None when none of them
-    is waiting to be asked about.
+    The same counts as count_events_deletions_in_flight and
+    count_small_events_deletions_in_flight and, from the same read, the earliest time
+    one of the watched deletions is due to be asked about again, so that an idle loop
+    can sleep until then rather than for its fixed interval. None when none of them is
+    waiting to be asked about.
 
     Due is when the selection in process_task_events_to_delete takes the record again:
     once both es_task_checked and last_failure_time are old enough. A claimed record is
     left out of it, a worker is handling it right now
     """
     in_flight = 0
+    small_in_flight = 0
     next_due = None
-    for record in TaskEventsToDelete.objects(events_deletions_in_flight_query()).only(
-        "status", "retry_count", "es_task_checked", "last_failure_time"
+    for record in TaskEventsToDelete.objects(events_deletions_watched_query()).only(
+        "status",
+        "retry_count",
+        "es_task_checked",
+        "last_failure_time",
+        "es_task_events",
     ):
-        in_flight += 1
+        if is_small_deletion(record.es_task_events):
+            small_in_flight += 1
+        else:
+            in_flight += 1
         if (
             record.status != TaskEventsDeleteStatus.created
             or record.retry_count >= max_retries
@@ -1289,7 +1389,7 @@ def events_deletions_in_flight_and_next_due() -> Tuple[int, Optional[datetime]]:
         if next_due is None or due < next_due:
             next_due = due
 
-    return in_flight, next_due
+    return in_flight, small_in_flight, next_due
 
 
 def split_oversized_record(record: TaskEventsToDelete) -> TaskEventsToDelete:
@@ -1339,24 +1439,29 @@ def process_task_events_to_delete(
     in_flight: Optional[int] = None,
     finished_ids: Optional[list] = None,
     started_ids: Optional[list] = None,
+    small_in_flight: Optional[int] = None,
+    small_started_ids: Optional[list] = None,
 ) -> bool:
     """
     Claim the next due TaskEventsToDelete record and move it one step: either start its
     events deletion in ES, or ask ES whether the deletion it already owns has finished.
     Returns True if a record was taken.
 
-    'in_flight' is how many deletions ES is already running for us. The drain counts it
-    once and passes it, so that taking each record does not repeat the count. Counted
-    here when not passed.
+    'in_flight' and 'small_in_flight' are how many large and small deletions ES is
+    already running for us. The drain counts them once and passes them, so that taking
+    each record does not repeat the count. Counted here when not passed.
 
-    So that the caller can keep that count up to date, the id of a record whose deletion
-    this pass found finished is added to 'finished_ids', and the id of a record that this
-    pass started a deletion for to 'started_ids', when given
+    So that the caller can keep those counts up to date, the id of a record whose
+    deletion this pass found finished is added to 'finished_ids', and the id of a record
+    that this pass started a large or a small deletion for to 'started_ids' or to
+    'small_started_ids', when given
     """
     now = datetime.utcnow()
     if in_flight is None:
         reclaim_abandoned_event_deletions(now)
         in_flight = count_events_deletions_in_flight()
+    if small_in_flight is None:
+        small_in_flight = count_small_events_deletions_in_flight()
 
     selection = (
         Q(status=TaskEventsDeleteStatus.created)
@@ -1375,12 +1480,18 @@ def process_task_events_to_delete(
         )
     )
 
-    if in_flight >= max_deletions_in_flight:
-        # at the ceiling only the deletions that are already running are looked at. The
-        # limit is applied by narrowing what may be selected rather than by claiming a
-        # record and putting it back: a record that cannot start now keeps its retries,
-        # is not hidden behind a claim from the worker that could take it in a moment,
-        # and is picked up by a later pass with nothing to undo.
+    at_ceiling = in_flight >= max_deletions_in_flight
+    small_at_ceiling = small_in_flight >= max_small_deletions_in_flight
+    if at_ceiling or small_at_ceiling:
+        # at a ceiling only the deletions that are already running are looked at, and
+        # the ones that may still start under the other ceiling. The limit is applied by
+        # narrowing what may be selected rather than by claiming a record and putting it
+        # back: a record that cannot start now keeps its retries, is not hidden behind a
+        # claim from the worker that could take it in a moment, and is picked up by a
+        # later pass with nothing to undo. A record whose size is not known yet is the
+        # exception: it is claimed once to be counted, and if its ceiling is reached it
+        # is given back with its count and from then on left out here, see
+        # start_events_deletion.
         # Polling is never held back by the ceiling - it is one cheap tasks.get, and it
         # is the only thing that makes the count go down.
         # The count and the claim are two statements, and each drain counts once, so
@@ -1389,13 +1500,26 @@ def process_task_events_to_delete(
         # a predictable bound on the delete pressure rather than an exact number.
         # The same field the count reads, so there is one invariant to keep rather than
         # two, and the sparse index on it serves both
-        selection &= Q(es_task_started__exists=True)
+        startable = Q(es_task_started__exists=True)
+        if small_deletion_max_events > 0:
+            if not (at_ceiling and small_at_ceiling):
+                startable |= Q(es_task_events__exists=False)
+            if not small_at_ceiling:
+                startable |= Q(es_task_events__lt=small_deletion_max_events)
+            if not at_ceiling:
+                startable |= Q(es_task_events__gte=small_deletion_max_events)
+        if at_ceiling or small_deletion_max_events > 0:
+            selection &= startable
 
     # claimed with one findAndModify, so that two workers cannot take the same record:
     # the selection is deterministically ordered, so without the claim every instance
     # would pick the same one and run the same two unbounded scrolls and the same
     # delete_by_query over the same documents
-    record = TaskEventsToDelete.objects(selection).order_by("retry_count").modify(
+    # oldest first among the records with as many retries, so that a deletion queued
+    # long ago is not overtaken for good by the ones queued after it
+    record = TaskEventsToDelete.objects(selection).order_by(
+        "retry_count", "created"
+    ).modify(
         new=True,
         status=TaskEventsDeleteStatus.processing,
         processing_since=now,
@@ -1404,7 +1528,7 @@ def process_task_events_to_delete(
     if not record:
         return False
 
-    started = False
+    started = None
     try:
         if record.es_task_ids:
             log.debug(
@@ -1419,7 +1543,9 @@ def process_task_events_to_delete(
                 f"Processing event cleanup for company: {record.company}, "
                 f"entity_ids: {record.entity_ids}, model: {record.model}"
             )
-            started = start_events_deletion(record)
+            started = start_events_deletion(
+                record, at_ceiling=at_ceiling, small_at_ceiling=small_at_ceiling
+            )
     except Exception as ex:
         # one update, not two: a crash between them would leave a record with
         # retry_count at the limit and the status still created, which the selection
@@ -1455,10 +1581,11 @@ def process_task_events_to_delete(
         # holding a place that turns out to be free costs one pass, exceeding the ceiling
         # costs the cluster. A failed poll started nothing. The ids read at the claim,
         # so a start that saved some before failing is still a start here
-        started = not record.es_task_ids
+        started = None if record.es_task_ids else LARGE_DELETION
 
-    if started and started_ids is not None:
-        started_ids.append(record.id)
+    started_by_size = {LARGE_DELETION: started_ids, SMALL_DELETION: small_started_ids}
+    if started and started_by_size[started] is not None:
+        started_by_size[started].append(record.id)
     return True
 
 
@@ -1480,9 +1607,10 @@ def drain_task_events_to_delete(next_due: Optional[list] = None) -> int:
     es_task_poll_interval_sec, so that the record is due again no sooner than
     es_task_first_poll_sec later; a failure stamps last_failure_time, which it requires
     to be older than retry_timeout_sec; a finished deletion takes its record with it;
-    and a record that may not start yet is not selected at all. So the drain touches
-    each record at most once per es_task_first_poll_sec - in practice once - and then
-    finds nothing.
+    and a record that may not start yet is claimed at most once, to be counted, and is
+    then left out of the selection for as long as the ceiling of its size is reached.
+    So the drain touches each record at most once per es_task_first_poll_sec - in
+    practice once - and then finds nothing.
 
     The bound is for the records that are done in a single pass - the ones whose entities
     have no events left own no ES task, so the in flight ceiling does not pace them and
@@ -1493,31 +1621,39 @@ def drain_task_events_to_delete(next_due: Optional[list] = None) -> int:
     reclaim_abandoned_event_deletions(datetime.utcnow())
 
     # counted once for the whole drain rather than once per record: the sparse index
-    # makes the count cheap, not free. The starts are added as they happen, and the count
-    # is taken again when a poll of this drain finds a deletion finished, so that its
+    # makes the counts cheap, not free. The starts are added as they happen, and the
+    # counts are taken again when a poll of this drain finds a deletion finished, so that its
     # place goes to the next record of the same drain. Counted rather than subtracted:
     # the finished deletion may have been started by another worker after the count, and
     # taking it off would put the count below the truth. One that another worker finds
     # finished keeps its place until the next count - the error is a pass late rather
     # than a deletion too many
-    in_flight, due = events_deletions_in_flight_and_next_due()
+    in_flight, small_in_flight, due = events_deletions_in_flight_and_next_due()
     if next_due is not None and due:
         next_due.append(due)
 
     processed = 0
     finished_ids = []
     started_ids = []
+    small_started_ids = []
     while processed < max_records_per_drain:
         if not process_task_events_to_delete(
-            in_flight, finished_ids=finished_ids, started_ids=started_ids
+            in_flight,
+            finished_ids=finished_ids,
+            started_ids=started_ids,
+            small_in_flight=small_in_flight,
+            small_started_ids=small_started_ids,
         ):
             break
         if finished_ids:
             in_flight = count_events_deletions_in_flight()
+            small_in_flight = count_small_events_deletions_in_flight()
             finished_ids.clear()
-        elif started_ids:
+        else:
             in_flight += len(started_ids)
+            small_in_flight += len(small_started_ids)
         started_ids.clear()
+        small_started_ids.clear()
         processed += 1
 
     return processed
