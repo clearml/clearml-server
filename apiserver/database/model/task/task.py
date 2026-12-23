@@ -177,29 +177,38 @@ class Task(AttributedDocument):
         "strict": strict,
         "indexes": [
             "created",
-            "started",
-            "completed",
-            "active_duration",
             "parent",
             "project",
-            "last_update",
-            "status_changed",
             "models.input.model",
             ("company", "name"),
             ("company", "created"),
+            # the started ranges of the workloads and the statistics, which
+            # always come with the company
+            ("company", "started"),
+            # the workloads tasks whose status changed in the time range
+            ("company", "status_changed"),
             ("company", "status", "type"),
-            ("company", "last_update"),
+            # The default sort of the task lists. get_many appends the id to any
+            # ordering, so only an index that ends with the id can return the
+            # tasks in that order. Without it every candidate plan sorts all the
+            # matching tasks in memory before returning the first one
+            ("company", "-last_update", "id"),
+            ("company", "project", "-last_update", "id"),
             ("company", "system_tags", "type", "last_update"),
             ("company", "type", "system_tags", "status"),
             ("company", "project", "type", "system_tags", "status"),
             ("status", "last_update"),  # for maintenance tasks
+            # The queries filtered or sorted by a hyperparam or metric run with the
+            # numeric collation that no plain index can serve. This one bounds them
+            # by the company and project, and gives the default sort of a project
+            # table. Named, since the plain index has the same keys
             {
-                "fields": ["company", "project"],
+                "name": "company_1_project_1_last_update_-1__id_1_numeric",
+                "fields": ["company", "project", "-last_update", "id"],
                 "collation": AttributedDocument._numeric_locale,
             },
             # distinct queries support
             ("company", "tags"),
-            ("company", "system_tags"),
             ("company", "project", "tags"),
             ("company", "project", "system_tags"),
             ("company", "user"),

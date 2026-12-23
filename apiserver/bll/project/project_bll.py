@@ -946,7 +946,9 @@ class ProjectBLL:
             company_id, projects, include_subprojects=include_subprojects, state=state
         )
 
-        parent_ids = set(Task.objects(query).distinct("parent"))
+        # the tasks with no parent add nothing. When a filter rules out a distinct
+        # scan, (company, parent) then bounds the fetch to the tasks with a parent
+        parent_ids = set(Task.objects(query & Q(parent__ne=None)).distinct("parent"))
         if not parent_ids:
             return []
 

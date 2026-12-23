@@ -47,6 +47,11 @@ class Queue(DbModelMixin, Document):
     meta = {
         "db_alias": Database.backend,
         "strict": strict,
+        "indexes": [
+            # the queues holding a task, looked up on every enqueue, stop, reset
+            # and delete of a task, and by its prefix the queues of a company
+            ("company", "entries.task"),
+        ],
     }
 
     id = StringField(primary_key=True)

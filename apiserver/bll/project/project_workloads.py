@@ -75,10 +75,27 @@ class ProjectWorkloads:
             "$match": {
                 "company": {"$in": ["", company_id]},
                 "started": {"$exists": True, "$lt": end},
-                "$or": [
-                    {"status": "in_progress"},
-                    {"completed": {"$gt": start}},
-                    {"completed": {"$exists": False}, "status_changed": {"$gt": start}},
+                "$and": [
+                    {
+                        "$or": [
+                            {"status": "in_progress"},
+                            {"completed": {"$gt": start}},
+                            {
+                                "completed": {"$exists": False},
+                                "status_changed": {"$gt": start},
+                            },
+                        ]
+                    },
+                    # implied by the $or above: completed is stamped in the status
+                    # change that also stamps status_changed, which only moves
+                    # forward. Unlike it, served by company_1_status_changed_1
+                    # (completed_1 is dropped)
+                    {
+                        "$or": [
+                            {"status": "in_progress"},
+                            {"status_changed": {"$gt": start}},
+                        ]
+                    },
                 ],
                 **optional_filters,
             }
