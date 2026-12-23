@@ -21,7 +21,7 @@ class Payload(Dictable):
     @identity.setter
     def identity(self, value):
         if isinstance(value, dict):
-            value = Identity(**value)
+            value = Identity.from_dict(value)
         else:
             assert isinstance(value, Identity)
         self._identity = value
