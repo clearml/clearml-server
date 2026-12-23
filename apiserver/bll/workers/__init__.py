@@ -30,7 +30,7 @@ from apiserver.database.model.company import Company
 from apiserver.database.model.project import Project
 from apiserver.database.model.queue import Queue
 from apiserver.database.model.task.task import Task
-from apiserver.redis_manager import redman
+from apiserver.redis_manager import redman, SCAN_COUNT
 from apiserver.utilities.dicts import nested_get
 from .stats import WorkerStats
 
@@ -486,7 +486,7 @@ class WorkerBLL:
                 else "*"
             )
             match = self._get_worker_key(company, user, pattern)
-            return list(self.redis.scan_iter(match))
+            return list(self.redis.scan_iter(match, count=SCAN_COUNT))
 
         def filter_by_user_and_pattern(in_keys: Set[bytes]) -> Set[bytes]:
             if user != "*":

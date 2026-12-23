@@ -6,9 +6,11 @@ from redis import Redis
 
 from apiserver.config_repo import config
 from apiserver.bll.project import project_ids_with_children
+from apiserver.database.distinct_tags import distinct_tags
 from apiserver.database.model.base import GetMixin
 from apiserver.database.model.model import Model
 from apiserver.database.model.task.task import Task
+from apiserver.redis_manager import SCAN_COUNT
 
 log = config.logger(__file__)
 _settings_prefix = "services.organization"
@@ -45,7 +47,10 @@ class _TagsCache:
         # else:
         #     query &= Q(system_tags__nin=[EntityVisibility.hidden.value])
 
-        return self.db_cls.objects(query).distinct(field)
+        # Only the company-wide query goes through the partial index. A
+        # project-scoped one is already served by ("company", "project",
+        # "tags") with all bounds tight.
+        return distinct_tags(self.db_cls, field, query, use_partial_index=not project)
 
     def _get_tags_cache_key(
         self,
@@ -134,14 +139,21 @@ class _TagsCache:
     def _delete_redis_keys(
         self, company_id: str, projects: Sequence[str], fields: Sequence[str]
     ):
-        redis_keys = list(
-            chain.from_iterable(
-                self.redis.keys(
-                    self._get_tags_cache_key(company_id, field=f, project=p) + "*"
+        keys = []
+        for field in fields:
+            for project in set(projects) | {None}:
+                pattern = self._get_tags_cache_key(
+                    company_id, field=field, project=project
                 )
-                for f in fields
-                for p in set(projects) | {None}
-            )
-        )
-        for key in redis_keys:
-            self.redis.delete(key)
+                keys.extend(self.redis.scan_iter(pattern + "*", count=SCAN_COUNT))
+
+        if not keys:
+            return
+
+        # one delete per key: the keys are not hash tagged, so on a Redis cluster
+        # they span slots and a multi key delete would be rejected. The pipeline
+        # still hands them to each node in one go
+        pipe = self.redis.pipeline()
+        for key in keys:
+            pipe.delete(key)
+        pipe.execute()

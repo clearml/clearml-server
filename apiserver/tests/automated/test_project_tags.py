@@ -1,4 +1,5 @@
 from datetime import datetime
+from uuid import uuid4
 
 from apiserver.tests.automated import TestService
 
@@ -114,6 +115,41 @@ class TestProjectTags(TestService):
         self.api.models.update_tags(ids=[model], add_tags=new_tags)
         data = self.api.projects.get_model_tags(projects=[p])
         self.assertEqual(set(data.tags), {*new_tags, *initial_tags})
+
+    def test_unscoped_tags_return_all(self):
+        """
+        The company-wide tags distinct runs against a partial index with an
+        explicit hint. A hint on the wrong index returns an incomplete list
+        instead of failing, so assert the new tags actually come back.
+        """
+        p = self.create_temp("projects", name="Test unscoped tags", description="test")
+        task_tags = [f"unscoped task {uuid4().hex}" for _ in range(3)]
+        self.new_task(project=p, tags=task_tags)
+        model_tags = [f"unscoped model {uuid4().hex}" for _ in range(3)]
+        self.new_model(project=p, tags=model_tags)
+
+        # no 'projects', so these are the company-wide queries
+        self.assertLessEqual(
+            set(task_tags), set(self.api.projects.get_task_tags().tags)
+        )
+        self.assertLessEqual(
+            set(model_tags), set(self.api.projects.get_model_tags().tags)
+        )
+        company_tags = set(self.api.organization.get_tags().tags)
+        self.assertLessEqual({*task_tags, *model_tags}, company_tags)
+
+    def test_tags_not_limited_by_default(self):
+        """
+        services.organization.tags.max_returned defaults to 0, meaning no limit.
+        Guards against a capped default shipping, and against the cap being
+        applied when it is not configured.
+        """
+        p = self.create_temp("projects", name="Test tags limit", description="test")
+        tags = sorted(f"limit {i:02d} {uuid4().hex}" for i in range(12))
+        self.new_task(project=p, tags=tags)
+
+        data = self.api.projects.get_task_tags(projects=[p])
+        self.assertEqual(tags, data.tags)
 
     def new_task(self, **kwargs):
         self.update_missing(

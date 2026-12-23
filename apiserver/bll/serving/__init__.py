@@ -16,7 +16,7 @@ from apiserver.apimodels.serving import (
 from apiserver.apimodels.workers import MachineStats
 from apiserver.apierrors import errors
 from apiserver.config_repo import config
-from apiserver.redis_manager import redman
+from apiserver.redis_manager import redman, SCAN_COUNT
 from .stats import ServingStats
 
 
@@ -154,7 +154,11 @@ class ServingBLL:
         self,
         company_id: str,
     ) -> Sequence[ServingContainerEntry]:
-        keys = list(self.redis.scan_iter(self._get_container_key(company_id, "*")))
+        keys = list(
+            self.redis.scan_iter(
+                self._get_container_key(company_id, "*"), count=SCAN_COUNT
+            )
+        )
         entries = []
         for key in keys:
             data = self.redis.get(key)
