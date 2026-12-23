@@ -108,6 +108,7 @@ class TestPipelines(TestService):
         pipeline_id = res.pipeline
         pipeline_task = self.api.tasks.get_by_id(task=pipeline_id).task
         self.assertEqual(pipeline_task.runtime.version, new_pipeline_version)
+        self.assertEqual(pipeline_task.hyperparams.properties.version.value, new_pipeline_version)
 
         # cannot create a pipeline under another pipeline
         with self.api.raises(errors.bad_request.ProjectAlreadyPipeline):
