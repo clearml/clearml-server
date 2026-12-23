@@ -52,16 +52,81 @@ def get_user(call, company_id, user_id, only=None):
         return res.to_proper_dict()
 
 
+def _without_hidden_user_fields(data: dict) -> dict:
+    """
+    The request with the users' hidden fields (exclude_by_default, e.g.
+    preferences) dropped wherever a field is named, so that they are neither
+    returned for other users nor matched or sorted on
+    """
+    hidden = tuple(User.get_exclude_fields())
+
+    def is_hidden(name) -> bool:
+        if not isinstance(name, str):
+            return False
+        name = name.lstrip("+-").replace("__", ".")
+        return any(name == f or name.startswith(f"{f}.") for f in hidden)
+
+    def names(value) -> list:
+        # the field names in a projection / ordering / multi-field value: a
+        # name, a list of names, or a dict, which the query builder reads by its
+        # keys; anything else names none
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, dict):
+            value = list(value)
+        if isinstance(value, list):
+            return [v for v in value if isinstance(v, str)]
+        return []
+
+    visible_fields = [f for f in User.get_fields() if not is_hidden(f)]
+
+    def without_hidden(field_names: list) -> list:
+        # "*" stands for every field: every visible one
+        result = []
+        for name in field_names:
+            if name == "*":
+                result.extend(visible_fields)
+            elif not is_hidden(name):
+                result.append(name)
+        return result
+
+    data = {k: v for k, v in (data or {}).items() if not is_hidden(k)}
+    # "projection" is read in place of only_fields
+    for key in ("only_fields", "projection", "order_by"):
+        if key in data:
+            requested = names(data[key])
+            data[key] = without_hidden(requested)
+            # a projection of hidden fields only stays a narrow one
+            if key != "order_by" and requested and not data[key]:
+                data[key] = ["id"]
+    for key in ("_any_", "_or_", "_all_", "_and_"):
+        value = data.get(key)
+        if isinstance(value, dict) and "fields" in value:
+            fields = [f for f in names(value["fields"]) if not is_hidden(f)]
+            data[key] = {**value, "fields": fields}
+    filters = data.get("filters")
+    if isinstance(filters, dict):
+        data["filters"] = {k: v for k, v in filters.items() if not is_hidden(k)}
+    return data
+
+
 @endpoint("users.get_by_id")
 def get_by_id(call: APICall, company_id, request: UserRequest):
     user_id = request.user
-    call.result.data = {"user": get_user(call, company_id, user_id)}
+    user = get_user(call, company_id, user_id)
+    if user_id != call.identity.user:
+        # another user's hidden fields (preferences) are not returned
+        for field in User.get_exclude_fields():
+            user.pop(field, None)
+    call.result.data = {"user": user}
 
 
 @endpoint("users.get_all_ex")
 def get_all_ex(call: APICall, company_id, _):
     with translate_errors_context("retrieving users"):
-        res = User.get_many_with_join(company=company_id, query_dict=call.data)
+        res = User.get_many_with_join(
+            company=company_id, query_dict=_without_hidden_user_fields(call.data)
+        )
 
         call.result.data = {"users": res}
 
@@ -69,7 +134,7 @@ def get_all_ex(call: APICall, company_id, _):
 @endpoint("users.get_all_ex", min_version="2.8")
 def get_all_ex2_8(call: APICall, company_id, _):
     with translate_errors_context("retrieving users"):
-        data = call.data
+        data = _without_hidden_user_fields(call.data)
         active_in_projects = call.data.get("active_in_projects", None)
         if active_in_projects is not None:
             active_users = project_bll.get_active_users(
@@ -90,9 +155,8 @@ def get_all_ex2_8(call: APICall, company_id, _):
 @endpoint("users.get_all")
 def get_all(call: APICall, company_id, _):
     with translate_errors_context("retrieving users"):
-        res = User.get_many(
-            company=company_id, parameters=call.data, query_dict=call.data
-        )
+        data = _without_hidden_user_fields(call.data)
+        res = User.get_many(company=company_id, parameters=data, query_dict=data)
 
         call.result.data = {"users": res}
 

@@ -98,6 +98,16 @@ def stats_aggregate_kwargs(pipeline: Sequence[dict]) -> dict:
     return {"hint": project_stats_hint}
 
 
+
+def _is_filter_field_name(field) -> bool:
+    """A document field path: no empty part and no part starting with "$" """
+    if not isinstance(field, str):
+        return False
+    for part in field.split("."):
+        if not part or part.startswith("$"):
+            return False
+    return True
+
 class ProjectBLL:
     child_classes = (Task, Model)
 
@@ -1063,8 +1073,17 @@ class ProjectBLL:
         if not filter_:
             return conditions
 
+        # a filter on a field the conditions above already set (company, the
+        # project field, user) is ANDed with them rather than replacing them, so
+        # the caller's filter only narrows the company and projects
+        server_conditions = set(conditions)
+        and_conditions = []
         or_conditions = []
         for field, field_filter in filter_.items():
+            if not _is_filter_field_name(field):
+                raise errors.bad_request.ValidationError(
+                    f"Not a field name in the filter: {field}"
+                )
             if not (field_filter and isinstance(field_filter, (list, dict))):
                 raise errors.bad_request.ValidationError(
                     f"Non empty list or dictionary expected for the field: {field}"
@@ -1101,6 +1120,8 @@ class ProjectBLL:
                             ]
                         }
                     )
+                elif field in server_conditions:
+                    and_conditions.append({field: field_conditions})
                 else:
                     conditions[field] = field_conditions
 
@@ -1110,6 +1131,9 @@ class ProjectBLL:
             else:
                 # noinspection PyTypeChecker
                 conditions["$and"] = [c for c in or_conditions]
+
+        if and_conditions:
+            conditions["$and"] = [*conditions.get("$and", []), *and_conditions]
 
         return conditions
 
