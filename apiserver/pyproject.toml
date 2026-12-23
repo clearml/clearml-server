@@ -35,7 +35,7 @@ dependencies = [
     "psutil>=5.6.5",
     "pyhocon>=0.3.51",
     "pyjwt>=2.15.1",
-    "pymongo==4.18.3",
+    "pymongo==4.20.2",
     "python-rapidjson>=0.6.3",
     "redis==7.0.1",
     "requests>=2.13.0",
@@ -52,10 +52,16 @@ dependencies = [
 # (clearml_agent.backend_api.Session in fileserver/auth.py), which does not
 # need it, so it is left out
 override-dependencies = ["virtualenv ; python_version < '0'"]
-# clearml-agent >=3.0.2 caps setuptools<82; without the floor the universal
-# lock picks the newest setuptools and falls back to clearml-agent 2.x
-# (psutil<7.1)
-constraint-dependencies = ["clearml-agent>=3"]
+constraint-dependencies = [
+    # clearml-agent >=3.0.2 caps setuptools<82; without the floor the universal
+    # lock picks the newest setuptools and falls back to clearml-agent 2.x
+    # (psutil<7.1)
+    "clearml-agent>=3",
+    # minimum versions of transitive dependencies
+    "brotli>=1.2.1",
+    "dnspython>=2.9.2",
+    "pyasn1>=0.6.5",
+]
 
 [dependency-groups]
 dev = [
