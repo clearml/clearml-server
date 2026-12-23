@@ -85,9 +85,9 @@ class TestServing(TestService):
         self.assertEqual(details, new_details)
 
         # charts
-        sleep(5)  # give time to ES to accomodate data
-        to_date = int(time()) + 40
-        from_date = to_date - 100
+        sleep(5)  # give time to ES to accommodate data
+        to_date = int(time()) + 100
+        from_date = to_date - 200
         for metric_type, title, value in (
             (None, "Number of Requests", 3000),
             ("requests_min", "Requests per Minute", 15),
@@ -106,13 +106,20 @@ class TestServing(TestService):
             self.assertEqual(res.computed_interval, 40)
             self.assertEqual(res.total.title, title)
             length = len(res.total.dates)
-            self.assertTrue(3 >= length >= 1)
+            self.assertTrue(4 >= length >= 3)
             self.assertEqual(len(res.total["values"]), length)
             self.assertIn(value, res.total["values"])
             self.assertEqual(set(res.instances), {container_id1, container_id2})
             for inst in res.instances.values():
                 self.assertEqual(inst.dates, res.total.dates)
                 self.assertEqual(len(inst["values"]), length)
+                if metric_type in [None, "requests"]:
+                    # for the default metric_type "requests" we are filling the points with no reports
+                    # with the values from the previous points
+                    self.assertTrue(inst["values"][-1])
+                else:
+                    # for other metric types we leave them 0s
+                    self.assertFalse(inst["values"][-1])
 
         # unregistering containers
         for container_id in (container_id1, container_id2):

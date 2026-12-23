@@ -270,20 +270,23 @@ class ServingStats:
                 }
             },
         }
-        hist_params = {}
-        if metric_type == MetricType.requests:
-            hist_params["min_doc_count"] = 1
-        else:
-            hist_params["extended_bounds"] = {
-                "min": int(from_date) * 1000,
-                "max": int(to_date) * 1000,
-            }
+        # total number of requests is a counter that should always go up
+        # cannot drop to 0 if report is missing in a certain interval
+        fill_gaps_with_prev_value = metric_type == MetricType.requests
+        left_bound = from_date
+        right_bound = to_date
+        # take 10 mins spare to the left so that we have enough chance to find a report
+        if fill_gaps_with_prev_value:
+            left_bound -= 600
         aggs = {
             "dates": {
                 "date_histogram": {
                     "field": "timestamp",
                     "fixed_interval": f"{interval}s",
-                    **hist_params,
+                    "extended_bounds": {
+                        "min": int(left_bound) * 1000,
+                        "max": int(right_bound) * 1000,
+                    },
                 },
                 "aggs": aggs,
             }
@@ -307,23 +310,40 @@ class ServingStats:
         dates_ = []
         total = []
         instances = defaultdict(list)
+        # the data before the first valid timestamp is not shown
+        # but can be used for filling gaps in the later buckets
+        first_valid_timestamp = int(from_date) * 1000
+        last_non_zero_values = {}
         # remove last interval if it's incomplete. Allow 10% tolerance
         last_valid_timestamp = (to_date - 0.9 * interval) * 1000
         for point in agg_res["dates"]["buckets"]:
             date_ = point["key"]
             if date_ > last_valid_timestamp:
                 break
-            dates_.append(date_)
-            total.append(nested_get(point, ("total_instances", "value"), 0))
+            date_in_range = date_ >= first_valid_timestamp
+            if date_in_range:
+                dates_.append(date_)
+                total.append(nested_get(point, ("total_instances", "value"), 0))
             if metrics_request.instance_charts:
                 found_keys = set()
                 for instance in nested_get(point, ("instances", "buckets"), []):
-                    instances[instance["key"]].append(
-                        nested_get(instance, ("sample", "value"), 0)
-                    )
-                    found_keys.add(instance["key"])
-                for missing_key in instance_keys - found_keys:
-                    instances[missing_key].append(0)
+                    key = instance["key"]
+                    value = nested_get(instance, ("sample", "value"), 0)
+                    if value:
+                        last_non_zero_values[key] = value
+                    if date_in_range:
+                        if not value and fill_gaps_with_prev_value:
+                            value = last_non_zero_values.get(key, 0)
+                        instances[key].append(value)
+                        found_keys.add(key)
+                if date_in_range:
+                    for missing_key in instance_keys - found_keys:
+                        missing_value = (
+                            last_non_zero_values.get(missing_key, 0)
+                            if fill_gaps_with_prev_value
+                            else 0
+                        )
+                        instances[missing_key].append(missing_value)
 
         koeff = multiplier if multiplier else 1.0
         hist_ret["total"]["dates"] = dates_
