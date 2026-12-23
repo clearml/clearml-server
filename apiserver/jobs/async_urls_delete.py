@@ -2,6 +2,7 @@ import os
 from abc import ABC, ABCMeta, abstractmethod
 from argparse import ArgumentParser
 from collections import defaultdict
+from copy import copy
 from datetime import datetime, timedelta
 from functools import partial
 from itertools import chain
@@ -335,7 +336,9 @@ class FileserverStorage(Storage):
 
     def __init__(self, company: str, fileserver_host: str = None):
         fileserver_host = fileserver_host or config.get("hosts.fileserver", None)
-        self.host = fileserver_host.rstrip("/")
+        # `or ""` before the strip: an unset host raises AttributeError on rstrip, and a host of
+        # "/" strips to nothing, and both must reach the warning rather than the caller
+        self.host = (fileserver_host or "").rstrip("/")
         if not self.host:
             log.warning("Fileserver host not configured")
 
@@ -575,6 +578,11 @@ class AWSStorage(Storage):
     def get_client(self, base: str, urls: Sequence[UrlToDelete]) -> Client:
         sample_url = urls[0].url
         cfg = self.configs.get_config_by_uri(sample_url)
+        if not (cfg.region or cfg.host) and self.configs._default_region:
+            # a listed bucket without a region would be deleted against boto3's
+            # us-east-1, which cannot reach opt-in regions. Copy, the configs are shared
+            cfg = copy(cfg)
+            cfg.region = self.configs._default_region
         boto_kwargs = {
             "endpoint_url": (("https://" if cfg.secure else "http://") + cfg.host)
             if cfg.host

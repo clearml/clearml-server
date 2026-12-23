@@ -104,20 +104,36 @@ class StorageBLL:
                 ),
             )
 
+        google = db_settings.google
+        default_credentials = (
+            google.credentials_json
+            if json_string
+            else self._assure_json_file(google.credentials_json)
+        )
+
         def get_bucket_config(bc: GoogleBucketSettings) -> GSBucketConfig:
             data = bc.to_proper_dict()
-            if not json_string and bc.credentials_json:
-                data["credentials_json"] = self._assure_json_file(bc.credentials_json)
+            if bc.credentials_json:
+                if not json_string:
+                    data["credentials_json"] = self._assure_json_file(
+                        bc.credentials_json
+                    )
+            elif not json_string:
+                # A bucket entry usually has no credentials of its own, they are
+                # set once at the top level. Without them the GS client falls back
+                # to the application default credentials and fails off GCP.
+                # Not done for json_string: those settings are returned to the
+                # caller as stored and may be saved back
+                data["credentials_json"] = default_credentials
+                if not data.get("project"):
+                    data["project"] = google.project
             return GSBucketConfig(**data)
 
-        google = db_settings.google
         buckets_configs = [get_bucket_config(b) for b in (google.buckets or [])]
         return GSBucketConfigurations(
             buckets=buckets_configs,
             default_project=google.project,
-            default_credentials=google.credentials_json
-            if json_string
-            else self._assure_json_file(google.credentials_json),
+            default_credentials=default_credentials,
         )
 
     def get_aws_settings_for_company(
