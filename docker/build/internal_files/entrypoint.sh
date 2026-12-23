@@ -62,6 +62,35 @@ EOF
         /tmp/configuration.json \
         /usr/share/nginx/html/configuration.json
 
+    # Add external onboarding tips to the built-in ones. The built-in tips are set aside
+    # on the first start (an empty list if the image has none), and every start merges
+    # from that copy, so a restarted container does not add the external tips again.
+    BUILTIN_TIPS=/usr/share/nginx/html/onboarding.json.bak
+    if test -f "/mnt/external_files/configs/onboarding.json"; then
+      if ! test -f "${BUILTIN_TIPS}"; then
+        if test -f /usr/share/nginx/html/onboarding.json; then
+          mv /usr/share/nginx/html/onboarding.json "${BUILTIN_TIPS}"
+        else
+          echo '{"onboarding": []}' > "${BUILTIN_TIPS}"
+        fi
+      fi
+      # A broken external file must not keep the webserver from starting
+      /opt/clearml/utilities/merge_onboarding_files.py \
+        --input-file "${BUILTIN_TIPS}" \
+        --input-file /mnt/external_files/configs/onboarding.json \
+        --output-file /usr/share/nginx/html/onboarding.json \
+        || { echo "Merging the external onboarding tips failed, using the built-in ones"; \
+             cp "${BUILTIN_TIPS}" /usr/share/nginx/html/onboarding.json; }
+    elif test -f "${BUILTIN_TIPS}"; then
+      # The external tips were removed since an earlier start
+      cp "${BUILTIN_TIPS}" /usr/share/nginx/html/onboarding.json
+    fi
+
+    # Add the images of external onboarding tips
+    if test -d "/mnt/external_files/configs/tips-images"; then
+      cp -af "/mnt/external_files/configs/tips-images" /usr/share/nginx/html
+    fi
+
     export NGINX_APISERVER_ADDR=${NGINX_APISERVER_ADDRESS:-http://apiserver:8008}
     export NGINX_FILESERVER_ADDR=${NGINX_FILESERVER_ADDRESS:-http://fileserver:8081}
     export COMMENT_IPV6_LISTEN=$([ "$DISABLE_NGINX_IPV6" = "true" ] && echo "#" || echo "")
@@ -87,6 +116,11 @@ elif [[ ${SERVER_TYPE} == "fileserver" ]]; then
       python3 fileserver.py
     fi
 
+# Other server types come from hooks an image can add, run with the remaining arguments
+elif [[ -f "/opt/clearml/entrypoint.d/${SERVER_TYPE}.sh" ]]; then
+    exec /bin/bash "/opt/clearml/entrypoint.d/${SERVER_TYPE}.sh" "${@:2}"
+
 else
-    echo "Server type ${SERVER_TYPE} is invalid. Please choose either apiserver, webserver or fileserver."
+    echo "Server type ${SERVER_TYPE} is invalid. Please choose either apiserver, webserver or fileserver" \
+         "(or a type with a /opt/clearml/entrypoint.d/<type>.sh hook)."
 fi
