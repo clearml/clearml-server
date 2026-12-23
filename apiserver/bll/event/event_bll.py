@@ -76,6 +76,19 @@ async_task_events_delete = config.get("services.tasks.async_events_delete", Fals
 async_delete_threshold = config.get(
     "services.tasks.async_events_delete_threshold", 100_000
 )
+# the most entities in one events deletion record of the async_urls_delete service, and
+# in one delete_by_query of the deletion it starts for it: a record is exactly one ES
+# task, so that the service can pace the deletions one record at a time. One number for
+# both rather than two that have to be kept in step: a chunk smaller than the record would
+# make the record several ES tasks again. Read once, the records and the service must agree
+_max_entities_per_record = config.get(
+    "services.async_urls_delete.max_entities_per_record", 1000
+)
+max_entities_per_delete = (
+    _max_entities_per_record
+    if _max_entities_per_record and _max_entities_per_record > 0
+    else 1000
+)
 
 
 class EventBLL(object):
@@ -1247,7 +1260,7 @@ class EventBLL(object):
         threshold alone when unthrottled). Null settings count as 0
         """
         doc_cap = async_delete_threshold or 0
-        rps = config.get("services.events.max_async_deleted_events_per_sec", 10000) or 0
+        rps = config.get("services.events.max_async_deleted_events_per_sec", 1000) or 0
         budget = config.get("services.events.max_sync_delete_seconds", 20) or 0
         max_events = max(0, min(doc_cap, int(rps * budget)) if rps > 0 else doc_cap)
         if total <= max_events:
@@ -1278,7 +1291,7 @@ class EventBLL(object):
         # less omits it. Throttled only while async_events_delete is on: with it off a
         # too large deletion cannot be scheduled and would be waited for at this rate
         # (async_delete is only ever set while it is on)
-        rps = config.get("services.events.max_async_deleted_events_per_sec", 10000)
+        rps = config.get("services.events.max_async_deleted_events_per_sec", 1000)
         params = {}
         if async_delete:
             # nothing waits to read the result
@@ -1344,12 +1357,12 @@ class EventBLL(object):
         # about whether a caller may wait, and here nobody does. Unthrottled, the
         # deletion would run at whatever speed ES manages, which is the load the queue
         # exists to pace
-        rps = config.get("services.events.max_async_deleted_events_per_sec", 10000)
+        rps = config.get("services.events.max_async_deleted_events_per_sec", 1000)
         if rps and rps > 0:
             params["requests_per_second"] = rps
 
         with translate_errors_context():
-            for tasks in chunked_iter(task_ids, self._scheduled_delete_batch_size()):
+            for tasks in chunked_iter(task_ids, max_entities_per_delete):
                 es_res = delete_company_events(
                     es=self.es,
                     company_id=company_id,

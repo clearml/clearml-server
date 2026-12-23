@@ -37,6 +37,10 @@ class TaskEventsToDelete(AttributedDocument):
             # so without this the ordering is an in memory sort over every pending
             # record. Same shape as the equivalent index on UrlToDelete
             ("status", "retry_count"),
+            # the in flight ceiling counts the records that hold an ES task before every
+            # drain. Sparse, so it holds only the records with an ES task - the running
+            # ones and the failed ones, which keep theirs - rather than the whole backlog
+            {"fields": ["es_task_started"], "sparse": True},
         ],
     }
 
