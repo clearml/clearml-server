@@ -85,6 +85,7 @@ from apiserver.bll.task import (
 )
 from apiserver.bll.task.task_cleanup import (
     delete_task_events_and_collect_urls,
+    schedule_task_events_for_delete,
     schedule_for_delete,
     CleanupResult,
 )
@@ -1064,7 +1065,8 @@ def _delete_task_events(
     user_id: str,
     tasks: Mapping[str, CleanupResult],
     delete_external_artifacts: bool,
-    sync_delete: bool,
+    sync_delete: bool = False,
+    return_file_urls: bool = False,
 ):
     if not tasks:
         return
@@ -1078,7 +1080,12 @@ def _delete_task_events(
     delete_external_artifacts = delete_external_artifacts and config.get(
         "services.async_urls_delete.enabled", True
     )
+    async_events_collection = config.get(
+        "services.async_urls_delete.events_async", True
+    )
+
     if delete_external_artifacts:
+        # Schedule model/artifact URLs for async file deletion (already known, no ES query needed)
         for t_id, cleanup_res in tasks.items():
             urls = set(cleanup_res.urls.model_urls) | set(
                 cleanup_res.urls.artifact_urls
@@ -1092,10 +1099,34 @@ def _delete_task_events(
                     can_delete_folders=False,
                 )
 
+    # Events are ALWAYS deleted from ES. URL collection (the heavy ES
+    # scroll over debug-image + plot events) only runs when at least
+    # one downstream consumer needs them: either we're going to delete
+    # external artifacts, or the caller asked to receive URLs in the
+    # response. Async path is reserved for the delete-external case —
+    # the worker unconditionally collects + schedules, no per-record
+    # flag needed.
+    collect_urls = delete_external_artifacts or return_file_urls
+    if delete_external_artifacts and async_events_collection:
+        schedule_task_events_for_delete(
+            company=company_id,
+            user=user_id,
+            entity_ids=task_ids,
+        )
+        if deleted_model_ids:
+            schedule_task_events_for_delete(
+                company=company_id,
+                user=user_id,
+                entity_ids=list(deleted_model_ids),
+                model=True,
+            )
+    else:
+        # Sync: events deleted inline. URLs collected only when needed.
         event_urls = delete_task_events_and_collect_urls(
             company=company_id,
             task_ids=task_ids,
             wait_for_delete=sync_delete,
+            collect_urls=collect_urls,
         )
         if deleted_model_ids:
             event_urls.update(
@@ -1104,25 +1135,16 @@ def _delete_task_events(
                     task_ids=list(deleted_model_ids),
                     model=True,
                     wait_for_delete=sync_delete,
+                    collect_urls=collect_urls,
                 )
             )
-
-        if event_urls:
+        if delete_external_artifacts and event_urls:
             schedule_for_delete(
                 task_id=task_ids[0],
                 company=company_id,
                 user=user_id,
                 urls=event_urls,
                 can_delete_folders=False,
-            )
-    else:
-        event_bll.delete_task_events(company_id, task_ids, wait_for_delete=sync_delete)
-        if deleted_model_ids:
-            event_bll.delete_task_events(
-                company_id,
-                list(deleted_model_ids),
-                model=True,
-                wait_for_delete=sync_delete,
             )
 
 
@@ -1145,6 +1167,7 @@ def reset(call: APICall, company_id, request: ResetRequest):
         tasks={task_id: cleanup_res},
         delete_external_artifacts=request.delete_external_artifacts,
         sync_delete=True,
+        return_file_urls=request.return_file_urls,
     )
     res = ResetResponse(
         **updates,
@@ -1191,6 +1214,7 @@ def reset_many(call: APICall, company_id, request: ResetManyRequest):
         tasks=tasks,
         delete_external_artifacts=request.delete_external_artifacts,
         sync_delete=False,
+        return_file_urls=request.return_file_urls,
     )
 
     call.result.data_model = ResetManyResponse(
@@ -1300,6 +1324,7 @@ def delete(call: APICall, company_id, request: DeleteRequest):
             tasks={request.task: cleanup_res},
             delete_external_artifacts=request.delete_external_artifacts,
             sync_delete=True,
+            return_file_urls=request.return_file_urls,
         )
         _reset_cached_tags(company_id, projects=[task.project] if task.project else [])
     call.result.data = dict(
@@ -1347,6 +1372,7 @@ def delete_many(call: APICall, company_id, request: DeleteManyRequest):
                 tasks=tasks,
                 delete_external_artifacts=request.delete_external_artifacts,
                 sync_delete=False,
+                return_file_urls=request.return_file_urls,
             )
         _reset_cached_tags(company_id, projects=list(projects))
 

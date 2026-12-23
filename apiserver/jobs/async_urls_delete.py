@@ -21,9 +21,14 @@ from mypy_boto3_s3.service_resource import Bucket as AWSBucket
 
 from apiserver.bll.auth import AuthBLL
 from apiserver.bll.storage import StorageBLL
+from apiserver.bll.task.task_cleanup import (
+    delete_task_events_and_collect_urls,
+    schedule_for_delete,
+)
 from apiserver.config.info import get_default_company
 from apiserver.config_repo import config
 from apiserver.database import db
+from apiserver.database.model.task_events_to_delete import TaskEventsToDelete
 from apiserver.database.model.url_to_delete import UrlToDelete, StorageType, DeletionStatus
 
 log = config.logger(f"JOB-{Path(__file__).name}")
@@ -558,6 +563,73 @@ class GoogleCloudStorage(Storage):
         )
 
 
+def process_task_events_to_delete():
+    """
+    Process pending TaskEventsToDelete records: collect event URLs from ES,
+    schedule them for file deletion, then delete the events from ES.
+    Returns True if any records were processed.
+    """
+    now = datetime.utcnow()
+    record = TaskEventsToDelete.objects(
+        Q(status="created")
+        & Q(retry_count__lt=max_retries)
+        & (
+            Q(last_failure_time__exists=False)
+            | Q(last_failure_time__lt=now - retry_timeout)
+        )
+    ).order_by("retry_count").first()
+
+    if not record:
+        return False
+
+    log.info(
+        f"Processing event cleanup for company: {record.company}, "
+        f"entity_ids: {record.entity_ids}, model: {record.model}"
+    )
+
+    try:
+        # The async path is entered only when external-artifact deletion
+        # was requested by the original caller — so the worker always
+        # collects URLs (heavy ES scroll) AND schedules them. Sync-only
+        # callers that don't want external artifacts deleted bypass this
+        # queue entirely (see project_cleanup / services/tasks / services/models).
+        event_urls = delete_task_events_and_collect_urls(
+            company=record.company,
+            task_ids=record.entity_ids,
+            model=record.model,
+            wait_for_delete=False,
+            collect_urls=True,
+        )
+
+        if event_urls:
+            schedule_for_delete(
+                task_id=record.entity_ids[0],
+                company=record.company,
+                user=record.user,
+                urls=event_urls,
+                can_delete_folders=False,
+            )
+
+        record.delete()
+        log.info(
+            f"Event cleanup completed for entity_ids: {record.entity_ids}, "
+            f"scheduled {len(event_urls)} URLs for external deletion"
+        )
+    except Exception as ex:
+        log.warning(
+            f"Failed to process event cleanup for entity_ids {record.entity_ids}: {ex}"
+        )
+        record.update(
+            inc__retry_count=1,
+            last_failure_time=datetime.utcnow(),
+            last_failure_reason=str(ex),
+        )
+        if record.retry_count + 1 >= max_retries:
+            record.update(status="failed")
+
+    return True
+
+
 def run_delete_loop(fileserver_host: str):
     storage_helpers = {
         StorageType.fileserver: partial(
@@ -568,6 +640,10 @@ def run_delete_loop(fileserver_host: str):
         StorageType.gs: GoogleCloudStorage,
     }
     while True:
+        # Phase 1: Process pending event collection and deletion
+        process_task_events_to_delete()
+
+        # Phase 2: Process pending URL deletions from storage
         now = datetime.utcnow()
         urls_query = (
             Q(status__ne=DeletionStatus.failed)

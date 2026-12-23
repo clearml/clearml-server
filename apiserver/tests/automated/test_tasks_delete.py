@@ -5,6 +5,23 @@ from apiserver.es_factory import es_factory
 from apiserver.tests.automated import TestService
 
 
+def _ensure_db_initialized():
+    """
+    Some tests below query MongoEngine documents directly to verify async
+    cleanup state. Tests in this repo normally run in pure-HTTP mode and
+    don't initialize MongoEngine connections in their own process. Call
+    DatabaseFactory.initialize() once if not already done, so .objects()
+    queries on apiserver models work from the test process.
+    """
+    from mongoengine.connection import get_connection, ConnectionFailure
+    from apiserver.database import DatabaseFactory, Database
+
+    try:
+        get_connection(Database.backend)
+    except (ConnectionFailure, KeyError):
+        DatabaseFactory.initialize()
+
+
 class TestTasksResetDelete(TestService):
     def setUp(self, **kwargs):
         super().setUp(version="2.13")
@@ -128,6 +145,204 @@ class TestTasksResetDelete(TestService):
         self.assertEqual(set(res.urls.artifact_urls), artifact_urls)
         with self.api.raises(errors.bad_request.InvalidTaskId):
             self.api.tasks.get_by_id(task=task)
+
+    # ----- async event-collection tests -----
+
+    def test_delete_schedules_async_event_record(self):
+        """
+        With services.async_urls_delete.events_async=true (default),
+        tasks.delete must NOT inline-collect event URLs; it must instead
+        create a TaskEventsToDelete record for the worker. Sync hint:
+        existing tests already assert event_urls=[] in the response —
+        this test verifies that the work moved to the new collection.
+        """
+        _ensure_db_initialized()
+        from apiserver.database.model.task_events_to_delete import TaskEventsToDelete
+
+        task = self.new_task()
+        self.send_debug_image_events(task)
+        self.send_plot_events(task)
+
+        # Snapshot pending records before
+        before = TaskEventsToDelete.objects(entity_ids=task).count()
+        self.assertEqual(before, 0)
+
+        # Delete with delete_external_artifacts (the async path requires it)
+        res = self.api.tasks.delete(task=task, force=True, return_file_urls=True)
+        self.assertTrue(res.deleted)
+        self.assertFalse(set(res.urls.event_urls))  # async path: empty in response
+
+        # A TaskEventsToDelete record for this task must now exist
+        records = list(TaskEventsToDelete.objects(entity_ids=task))
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record.entity_ids, [task])
+        self.assertFalse(record.model)              # task, not model
+        self.assertEqual(record.status, "created")
+        self.assertEqual(record.retry_count, 0)
+        # Cleanup
+        record.delete()
+
+    def test_worker_consumes_pending_record_and_schedules_urls(self):
+        """
+        process_task_events_to_delete picks up a pending TaskEventsToDelete
+        record, deletes its events from ES, schedules the discovered URLs
+        for storage cleanup via UrlToDelete, then removes the record.
+        """
+        _ensure_db_initialized()
+        from apiserver.database.model.task_events_to_delete import TaskEventsToDelete
+        from apiserver.database.model.url_to_delete import UrlToDelete
+        from apiserver.jobs.async_urls_delete import process_task_events_to_delete
+
+        task = self.new_task()
+        debug_urls = self.send_debug_image_events(task)
+        plot_urls = self.send_plot_events(task)
+        expected_event_urls = debug_urls | plot_urls
+
+        # Trigger the scheduling
+        self.api.tasks.delete(task=task, force=True, return_file_urls=True)
+        record = TaskEventsToDelete.objects(entity_ids=task).first()
+        self.assertIsNotNone(record)
+
+        # Run one worker iteration directly
+        processed = process_task_events_to_delete()
+        self.assertTrue(processed)
+
+        # Record consumed
+        self.assertEqual(
+            TaskEventsToDelete.objects(entity_ids=task).count(),
+            0,
+        )
+
+        # URLs scheduled for storage deletion
+        scheduled = set(UrlToDelete.objects(task=task).scalar("url"))
+        self.assertTrue(
+            scheduled.issuperset(expected_event_urls),
+            f"missing scheduled URLs: {expected_event_urls - scheduled}",
+        )
+        # Cleanup the UrlToDelete rows we just created
+        UrlToDelete.objects(task=task).delete()
+
+    def test_worker_returns_false_when_nothing_to_do(self):
+        """process_task_events_to_delete returns False when no pending records."""
+        _ensure_db_initialized()
+        from apiserver.database.model.task_events_to_delete import TaskEventsToDelete
+        from apiserver.jobs.async_urls_delete import process_task_events_to_delete
+
+        # Drain anything left over from prior test runs in this DB
+        TaskEventsToDelete.objects(status="created").delete()
+        self.assertFalse(process_task_events_to_delete())
+
+    def test_delete_without_external_artifacts_uses_sync_path_and_skips_async_queue(self):
+        """
+        Regression for the (async=True, delete_external_artifacts=False)
+        hole, plus the optimization that followed: when the caller does
+        NOT want external artifacts deleted, the request takes the SYNC
+        path (no TaskEventsToDelete record is created — the async queue
+        is reserved for the "delete external artifacts" workload). Events
+        are still deleted from ES inline.
+        """
+        _ensure_db_initialized()
+        from apiserver.database.model.task_events_to_delete import TaskEventsToDelete
+
+        task = self.new_task()
+        self.send_debug_image_events(task)
+        self.send_plot_events(task)
+
+        before = TaskEventsToDelete.objects(entity_ids=task).count()
+        self.assertEqual(before, 0)
+
+        # delete_external_artifacts=False AND return_file_urls=False —
+        # sync path, no URL collection, no async queue, events still gone.
+        res = self.api.tasks.delete(
+            task=task,
+            force=True,
+            return_file_urls=False,
+            delete_external_artifacts=False,
+        )
+        self.assertTrue(res.deleted)
+
+        # No record was queued — the async path is opt-in via
+        # delete_external_artifacts=True.
+        self.assertEqual(
+            TaskEventsToDelete.objects(entity_ids=task).count(),
+            0,
+            "async queue should not be touched when delete_external_artifacts=False",
+        )
+
+    def test_delete_with_return_file_urls_but_no_external_artifacts_returns_urls(self):
+        """
+        When return_file_urls=True with delete_external_artifacts=False,
+        the sync path runs and DOES collect URLs (so the caller gets
+        them back in the response), but does NOT schedule any external
+        file deletion.
+        """
+        _ensure_db_initialized()
+        from apiserver.database.model.task_events_to_delete import TaskEventsToDelete
+        from apiserver.database.model.url_to_delete import UrlToDelete
+
+        task = self.new_task()
+        debug_urls = self.send_debug_image_events(task)
+        plot_urls = self.send_plot_events(task)
+        expected = debug_urls | plot_urls
+
+        res = self.api.tasks.delete(
+            task=task,
+            force=True,
+            return_file_urls=True,
+            delete_external_artifacts=False,
+        )
+        self.assertTrue(res.deleted)
+
+        # URLs come back in the response.
+        returned = set(res.urls.event_urls or [])
+        self.assertTrue(
+            returned.issuperset(expected),
+            f"expected event URLs in response when return_file_urls=True "
+            f"and delete_external_artifacts=False; got {returned}",
+        )
+        # But nothing was scheduled for external deletion.
+        self.assertEqual(
+            UrlToDelete.objects(task=task).count(),
+            0,
+            "should not schedule URLs for external deletion when "
+            "delete_external_artifacts=False",
+        )
+        # Sync path — no async record either.
+        self.assertEqual(
+            TaskEventsToDelete.objects(entity_ids=task).count(), 0
+        )
+
+    def test_delete_with_external_artifacts_uses_async_path(self):
+        """
+        When delete_external_artifacts=True (async_events_collection
+        defaults to True), the request creates a TaskEventsToDelete
+        record and returns fast. The async record no longer carries a
+        per-record flag; the worker always collects + schedules.
+        """
+        _ensure_db_initialized()
+        from apiserver.database.model.task_events_to_delete import TaskEventsToDelete
+
+        task = self.new_task()
+        self.send_debug_image_events(task)
+        self.send_plot_events(task)
+
+        res = self.api.tasks.delete(
+            task=task,
+            force=True,
+            return_file_urls=True,
+            delete_external_artifacts=True,
+        )
+        self.assertTrue(res.deleted)
+
+        records = list(TaskEventsToDelete.objects(entity_ids=task))
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        # Field has been removed from the model entirely.
+        self.assertFalse(hasattr(record, "delete_external_artifacts"))
+        record.delete()
+
+    # ----- end async event-collection tests -----
 
     def create_task_with_data(
         self, **kwargs
