@@ -1,0 +1,4 @@
+# Local uv environments (apiserver/.venv): the image installs its own from uv.lock
+**/.venv
+**/__pycache__
+**/.DS_Store
