@@ -1,4 +1,6 @@
+import random
 import re
+import string
 from functools import partial
 from typing import Sequence
 
@@ -114,13 +116,27 @@ def _validate_controller_task(
     return controller_task
 
 
-def _get_target_project_name(company: str, project_name: str, pipeline_name: str, task_name: str) -> str:
+def _get_target_project_name(company: str, task_name: str, project_name: str, pipeline_name: str = None) -> str:
     """
     Check the following requirements:
-    1. The project is writable by the calling user
-    2. The project is not a pipeline project
+    1. If pipeline name is present then it should be a valid project name
+    2. The project is writable by the calling user
+    3. The project is not a pipeline project
     If all the above requirements met then return the pipeline project name under the passed project
     """
+    min_name_length = max(Project.min_name_length, Task.min_name_length)
+    if pipeline_name:
+        pipeline_name = pipeline_name.strip()
+        if len(pipeline_name) < min_name_length or "/" in pipeline_name:
+            raise errors.bad_request.ValidationError(
+                f"Pipeline name should be at least {min_name_length} characters and cannot contain '/'"
+            )
+    else:
+        pipeline_name = task_name.replace("/", "|").strip()
+        missing_chars = min_name_length - len(pipeline_name)
+        if missing_chars > 0:
+            pipeline_name += ''.join(random.choices(string.ascii_lowercase, k=missing_chars))
+
     _get_writable_project_from_name(
         company=company,
         name=project_name,
@@ -133,7 +149,7 @@ def _get_target_project_name(company: str, project_name: str, pipeline_name: str
     if not target_project_name.endswith(pipelines_project_name):
         target_project_name += "/" + pipelines_project_name
 
-    return target_project_name + "/" + (pipeline_name or task_name)
+    return target_project_name + "/" + pipeline_name
 
 
 @endpoint("pipelines.check_new_run")
@@ -143,9 +159,9 @@ def check_new_run(call: APICall, company: str, request: CheckNewRunRequest):
     )
     target_project_name = _get_target_project_name(
         company=company,
+        task_name=controller_task.name,
         project_name=request.new_project_name,
         pipeline_name=request.new_pipeline_name,
-        task_name=controller_task.name,
     )
     existing_project = (
         Project.objects(company=company, name=target_project_name)
@@ -199,9 +215,9 @@ def start_pipeline(call: APICall, company_id: str, request: StartPipelineRequest
     if request.new_project_name:
         target_project_name = _get_target_project_name(
             company=company_id,
+            task_name=controller_task.name,
             project_name=request.new_project_name,
             pipeline_name=request.new_pipeline_name,
-            task_name=controller_task.name,
         )
         new_project_system_tags = [EntityVisibility.hidden.value, pipeline_tag]
 
