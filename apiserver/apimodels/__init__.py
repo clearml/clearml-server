@@ -90,6 +90,18 @@ class ListField(fields.ListField):
             item.validate()
 
 
+class ListOrSingleItemField(ListField):
+    def __init__(self, items_types, *args, **kwargs):
+        """Item types is a required parameter"""
+        super().__init__(items_types, *args, **kwargs)
+
+    def parse_value(self, values):
+        if isinstance(values, self.items_types):
+            values = [values]
+
+        return super().parse_value(values)
+
+
 class ScalarField(fields.BaseField):
 
     """String field."""
