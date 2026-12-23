@@ -33,10 +33,11 @@ class TaskEventsToDelete(AttributedDocument):
         "strict": strict,
         "indexes": [
             ("company", "status"),
-            # the worker selects on status and retry_count and orders by retry_count,
-            # so without this the ordering is an in memory sort over every pending
-            # record. Same shape as the equivalent index on UrlToDelete
-            ("status", "retry_count"),
+            # the worker selects on status and retry_count and orders by retry_count
+            # and then by created, so without this the ordering is an in memory sort
+            # over every pending record. Also serves what a (status, retry_count)
+            # index would, as on UrlToDelete
+            ("status", "retry_count", "created"),
             # the in flight ceiling counts the records that hold an ES task before every
             # drain. Sparse, so it holds only the records with an ES task - the running
             # ones and the failed ones, which keep theirs - rather than the whole backlog
@@ -76,6 +77,11 @@ class TaskEventsToDelete(AttributedDocument):
     # millions of events is legitimately hours of work
     es_task_progress = IntField()
     es_task_progressed = DateTimeField()
+    # how many events the deletion matched when it was counted before being started.
+    # A deletion of fewer than small_deletion_max_events runs outside the in flight
+    # ceiling. Kept on a large record given back at the ceiling, so that it is left out
+    # of the selection until a place is free instead of being counted again
+    es_task_events = IntField()
     # es_task_ids do not cover all the events of the record: the start failed after ES
     # accepted some of the chunks, or ES lost track of some of the tasks. Once the ones
     # it holds are finished the deletion is started over instead of the record released

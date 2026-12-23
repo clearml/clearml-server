@@ -1318,6 +1318,28 @@ class EventBLL(object):
         value = config.get("services.events.max_entities_per_scheduled_delete", 10000)
         return max(value if value and value > 0 else 10000, 100)
 
+    def count_task_events_to_delete(
+        self, company_id: str, task_ids: Sequence[str], cutoff: EventsCutoff = None
+    ) -> int:
+        """
+        The number of events that delete_task_events_in_background would delete for the
+        same arguments: the same query, in the same chunks. 0 when the company has no
+        events index
+        """
+        if check_empty_data(self.es, company_id, EventType.all):
+            return 0
+
+        with translate_errors_context():
+            return sum(
+                count_company_events(
+                    es=self.es,
+                    company_id=company_id,
+                    event_type=EventType.all,
+                    body={"query": get_task_events_query(tasks, cutoff)},
+                ).get("count", 0)
+                for tasks in chunked_iter(task_ids, max_entities_per_delete)
+            )
+
     def delete_task_events_in_background(
         self,
         company_id: str,
@@ -1342,9 +1364,9 @@ class EventBLL(object):
         a record in mongo rather than an open request, so it can wait for as long as the
         deletion takes.
 
-        A chunk with no matching events is not handed to ES at all: it is counted first
-        with the same query, and only the chunks that match something start an ES task.
-        A deletion with nothing left to delete then finishes without a task to watch,
+        The caller is expected to count the events first, see
+        count_task_events_to_delete, and not to call this when nothing matches: a
+        deletion with nothing left to delete then finishes without a task to watch,
         instead of holding a place among the deletions in flight until it is polled.
 
         If 'cutoff' is passed, only the events that it does not exclude are deleted
@@ -1368,20 +1390,11 @@ class EventBLL(object):
 
         with translate_errors_context():
             for tasks in chunked_iter(task_ids, max_entities_per_delete):
-                body = {"query": get_task_events_query(tasks, cutoff)}
-                # one count over a chunk of entities, the same query as the deletion
-                if not count_company_events(
-                    es=self.es,
-                    company_id=company_id,
-                    event_type=EventType.all,
-                    body=body,
-                ).get("count"):
-                    continue
                 es_res = delete_company_events(
                     es=self.es,
                     company_id=company_id,
                     event_type=EventType.all,
-                    body=body,
+                    body={"query": get_task_events_query(tasks, cutoff)},
                     **params,
                 )
                 if op_id := es_res.get("task"):
