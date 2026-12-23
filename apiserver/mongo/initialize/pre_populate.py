@@ -373,7 +373,7 @@ class PrePopulate:
             user_mapping = cls._import_users(zfile, company_id)
 
             if not user_id:
-                user_id, user_name = "__allegroai__", "Allegro.ai"
+                user_id, user_name = "__clearml__", "ClearML"
 
             existing_user = cls.user_cls.objects(id=user_id).only("id").first()
             if not existing_user:
