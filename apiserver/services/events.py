@@ -49,6 +49,7 @@ from apiserver.bll.event.scalar_key import ScalarKeyEnum, ScalarKey
 from apiserver.bll.model import ModelBLL
 from apiserver.bll.task import TaskBLL
 from apiserver.bll.task.utils import get_task_with_write_access
+from apiserver.bll.util import SafeFormatter
 from apiserver.config_repo import config
 from apiserver.database.model.model import Model
 from apiserver.database.model.task.task import Task
@@ -207,20 +208,13 @@ def download_task_log(call, company_id, request: TaskRequest):
 
         # validate line format placeholders
         valid_task_log_fields = {"asctime", "timestamp", "level", "worker", "msg"}
-
-        invalid_placeholders = set()
-        while True:
-            try:
-                line_format.format(
-                    **dict.fromkeys(valid_task_log_fields | invalid_placeholders)
-                )
-                break
-            except KeyError as e:
-                invalid_placeholders.add(e.args[0])
-            except Exception as e:
-                raise errors.bad_request.FieldsValueError(
-                    "invalid line format", error=e.args[0]
-                )
+        safe_formatter = SafeFormatter(allowed_fields=valid_task_log_fields)
+        try:
+            invalid_placeholders = safe_formatter.find_invalid_field_names(line_format)
+        except Exception as e:
+            raise errors.bad_request.FieldsValueError(
+                "invalid line format", error=e.args[0]
+            )
 
         if invalid_placeholders:
             raise errors.bad_request.FieldsValueError(
@@ -253,7 +247,7 @@ def download_task_log(call, company_id, request: TaskRequest):
                     yield json.dumps(ev) + "\n"
                 else:
                     try:
-                        yield line_format.format(**ev)
+                        yield safe_formatter.format(line_format, **ev)
                     except KeyError as ex:
                         raise errors.bad_request.FieldsValueError(
                             "undefined placeholders in line format",
