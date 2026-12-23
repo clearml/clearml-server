@@ -167,7 +167,7 @@ def delete_urls(urls_query: Q, storage: Storage):
             try:
                 deleted_paths, errors = client.delete_many(paths)
             except Exception as ex:
-                mark_retry_failed([url.id for url in urls], str(ex))
+                mark_retry_failed(list(ids_to_delete), str(ex))
                 log.warning(
                     f"Error deleting {len(paths)} files from {storage.name}: {str(ex)}"
                 )
@@ -420,31 +420,36 @@ class AzureStorage(Storage):
             # noinspection PyTypeChecker
             return os.path.join(*parsed.path.segments[1:])
 
-        @staticmethod
-        def _path_from_request_url(request_url: str) -> str:
-            try:
-                return furl(request_url).path.segments[-1]
-            except Exception:
-                return request_url
-
         def delete_many(
             self, paths: Sequence[str]
         ) -> Tuple[Sequence[str], Mapping[str, Sequence[str]]]:
+            """
+            Azure sends one sub-request per path in the order the paths were passed
+            and returns one response per sub-request in that same order, so the
+            responses can be matched to the paths by position. The path can not be
+            recovered from part.request.url: that url is relative and the number of
+            segments preceding the blob name differs between regular and emulator
+            accounts.
+            """
             try:
-                res = self.container.delete_blobs(*paths)
+                parts = self.container.delete_blobs(*paths)
             except PartialBatchErrorException as pex:
-                deleted = []
-                errors = defaultdict(list)
-                for part in pex.parts:
-                    if 300 >= part.status_code >= 200:
-                        deleted.append(self._path_from_request_url(part.request.url))
-                    else:
-                        errors[part.reason].append(
-                            self._path_from_request_url(part.request.url)
-                        )
-                return deleted, errors
+                parts = pex.parts
 
-            return [self._path_from_request_url(part.request.url) for part in res], {}
+            deleted = []
+            errors = defaultdict(list)
+            for path, part in zip(paths, parts):
+                if 200 <= part.status_code < 300 or (
+                    part.status_code == 404
+                    and part.headers.get("x-ms-error-code") != "ContainerNotFound"
+                ):
+                    # a missing blob is already gone, which is what we are after. A
+                    # missing container points at a wrong configuration and stays an error
+                    deleted.append(path)
+                else:
+                    errors[part.reason].append(path)
+
+            return deleted, errors
 
     def __init__(self, company: str):
         self.configs = storage_bll.get_azure_settings_for_company(company)
@@ -517,13 +522,6 @@ class AWSStorage(Storage):
                 path = path[len(self.base_url) :]
             path = path.lstrip("/")
             return path
-
-        @staticmethod
-        def _path_from_request_url(request_url: str) -> str:
-            try:
-                return furl(request_url).path.segments[-1]
-            except Exception:
-                return request_url
 
         def delete_many(
             self, paths: Sequence[str]
@@ -624,6 +622,11 @@ class GoogleCloudStorage(Storage):
         def delete_many(
             self, paths: Sequence[str]
         ) -> Tuple[Sequence[str], Mapping[str, Sequence[str]]]:
+            """
+            The error callback is invoked only for blobs that are already missing,
+            which is the state we are after. Any other failure is raised by the sdk
+            and fails the whole chunk.
+            """
             not_found = set()
 
             def error_callback(blob: google_storage.Blob):
@@ -632,8 +635,15 @@ class GoogleCloudStorage(Storage):
             self.container.delete_blobs(
                 [self.container.blob(p) for p in paths], on_error=error_callback,
             )
-            errors = {"Not found": list(not_found)} if not_found else {}
-            return list(set(paths) - not_found), errors
+            if not_found:
+                # debug and not info: this fires per chunk, and an object that is
+                # already gone is a success
+                log.debug(
+                    f"{len(not_found)} objects were already missing from Google Storage"
+                )
+
+            # two urls of one chunk can normalize to the same path
+            return list(dict.fromkeys(paths)), {}
 
     def __init__(self, company: str):
         self.configs = storage_bll.get_gs_settings_for_company(company)
