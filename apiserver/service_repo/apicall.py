@@ -464,6 +464,11 @@ class APICall(DataContainer):
         )
 
     @property
+    def remote_addr(self):
+        """The direct peer address (may be a proxy, unlike real_ip, which trusts X-Forwarded-For / X-Real-IP)"""
+        return self._remote_addr
+
+    @property
     def failed(self):
         return self.result and self.result.code != 200
 

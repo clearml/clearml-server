@@ -15,6 +15,11 @@ from apiserver.database.utils import get_options
 from apiserver.redis_manager import redman
 from .fixed_user import FixedUser
 from .identity import Identity
+from .log_utils import (
+    format_call_info,
+    get_token_context_info,
+    get_unverified_token_info,
+)
 from .payload import Payload, Token, Basic, AuthType
 
 log = config.logger(__file__)
@@ -36,35 +41,51 @@ def authorize_token(jwt_token, service, action, call):
     """Validate token against service/endpoint and requests data (dicts).
     Returns a parsed token object (auth payload)
     """
-    call_info = {"ip": call.real_ip}
+    # identity fields are collected on the success path, the rest only on failure
+    identity_info = {}
 
-    def log_error(msg):
-        info = ", ".join(f"{k}={v}" for k, v in call_info.items())
-        log.error(f"{msg} Call info: {info}")
+    def log_error(msg, reason=None, include_token_info=False, warning=False):
+        # the reason may hold client-controlled text, so it is logged as a
+        # (capped and escaped) field and the message itself stays fixed
+        info = {"reason": reason} if reason else {}
+        info.update(get_token_context_info(call, service, action, jwt_token))
+        info.update(identity_info)
+        if include_token_info:
+            info.update(get_unverified_token_info(jwt_token))
+        message = f"{msg} Call info: {format_call_info(info)}"
+        if warning:
+            log.warning(message)
+        else:
+            log.error(message)
 
     try:
         token = Token.from_encoded_token(jwt_token)
-        if is_token_revoked(token):
-            raise errors.unauthorized.InvalidToken("revoked token")
-        return token
+        identity_info["user_name"] = token.identity.user_name
+        identity_info["company_name"] = token.identity.company_name
+        # acted upon after the try, so that a revoked token is logged only once
+        revoked = is_token_revoked(token)
     except jwt.exceptions.InvalidKeyError as ex:
-        log_error("Failed parsing token.")
-        raise errors.unauthorized.InvalidToken(
-            "jwt invalid key error", reason=str(ex) or type(ex).__name__
-        )
+        reason = str(ex) or type(ex).__name__
+        log_error("Failed parsing token.", reason=reason, include_token_info=True)
+        raise errors.unauthorized.InvalidToken("jwt invalid key error", reason=reason)
     except jwt.InvalidTokenError as ex:
-        log_error("Failed parsing token.")
-        raise errors.unauthorized.InvalidToken(
-            "invalid jwt token", reason=str(ex) or type(ex).__name__
-        )
+        reason = str(ex) or type(ex).__name__
+        log_error("Failed parsing token.", reason=reason, include_token_info=True)
+        raise errors.unauthorized.InvalidToken("invalid jwt token", reason=reason)
     except ValueError as ex:
-        log_error(f"Failed while processing token: {ex}.")
-        raise errors.unauthorized.InvalidToken(
-            "failed processing token", reason=str(ex) or type(ex).__name__
-        )
-    except Exception:
-        log_error("Failed processing token.")
+        reason = str(ex) or type(ex).__name__
+        log_error("Failed while processing token.", reason=reason)
+        raise errors.unauthorized.InvalidToken("failed processing token", reason=reason)
+    except Exception as ex:
+        log_error("Failed processing token.", reason=str(ex) or type(ex).__name__)
         raise
+
+    if revoked:
+        identity_info["session_id"] = token.session_id
+        log_error("Revoked token.", warning=True)
+        raise errors.unauthorized.InvalidToken("revoked token")
+
+    return token
 
 
 def authorize_credentials(auth_data, service, action, call):
