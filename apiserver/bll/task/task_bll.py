@@ -212,6 +212,7 @@ class TaskBLL:
         input_models: Optional[Sequence[TaskInputModel]] = None,
         validate_references: bool = False,
         new_project_name: str = None,
+        new_project_system_tags: Sequence[str] = None,
         hyperparams_overrides: Optional[dict] = None,
         configuration_overrides: Optional[dict] = None,
     ) -> Tuple[Task, dict]:
@@ -302,6 +303,7 @@ class TaskBLL:
                 user=user_id,
                 company=company_id,
                 description="",
+                system_tags=new_project_system_tags,
             )
             new_project_data = {"id": project, "name": new_project_name}
 

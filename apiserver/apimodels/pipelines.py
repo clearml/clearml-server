@@ -14,8 +14,17 @@ class DeleteRunsRequest(models.Base):
     ids = ListField([str], required=True, validators=[Length(1)])
 
 
+class CheckNewRunRequest(models.Base):
+    task = fields.StringField(required=True)
+    new_project_name = fields.StringField(required=True)
+    new_pipeline_name = fields.StringField()
+
+
 class StartPipelineRequest(models.Base):
     task = fields.StringField(required=True)
     queue = fields.StringField(required=True)
     args = ListField(Arg)
     verify_watched_queue = fields.BoolField(default=False)
+    new_project_name = fields.StringField()
+    new_pipeline_name = fields.StringField()
+    new_pipeline_version = fields.IntField()
