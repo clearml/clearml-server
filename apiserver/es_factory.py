@@ -90,7 +90,7 @@ class ESFactory:
 
             args = cluster_config.get("args", {})
             _instances[cluster_name] = Elasticsearch(
-                hosts=hosts, http_auth=http_auth, **args
+                hosts=hosts, basic_auth=http_auth, **args
             )
 
         return _instances[cluster_name]
