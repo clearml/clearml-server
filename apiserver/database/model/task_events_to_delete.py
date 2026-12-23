@@ -1,7 +1,21 @@
-from mongoengine import StringField, DateTimeField, IntField, ListField, BooleanField
+from enum import StrEnum
+
+from mongoengine import (
+    StringField,
+    DateTimeField,
+    IntField,
+    ListField,
+    BooleanField,
+    EnumField,
+)
 
 from apiserver.database import Database, strict
 from apiserver.database.model import AttributedDocument
+
+
+class TaskEventsDeleteStatus(StrEnum):
+    created = "created"
+    failed = "failed"
 
 
 class TaskEventsToDelete(AttributedDocument):
@@ -16,6 +30,10 @@ class TaskEventsToDelete(AttributedDocument):
         "strict": strict,
         "indexes": [
             ("company", "status"),
+            # the worker selects on status and retry_count and orders by retry_count,
+            # so without this the ordering is an in memory sort over every pending
+            # record. Same shape as the equivalent index on UrlToDelete
+            ("status", "retry_count"),
         ],
     }
 
@@ -26,4 +44,4 @@ class TaskEventsToDelete(AttributedDocument):
     retry_count = IntField(default=0)
     last_failure_time = DateTimeField()
     last_failure_reason = StringField()
-    status = StringField(default="created", choices=["created", "failed"])
+    status = EnumField(TaskEventsDeleteStatus, default=TaskEventsDeleteStatus.created)
