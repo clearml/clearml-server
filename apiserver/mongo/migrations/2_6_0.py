@@ -6,6 +6,7 @@ from pymongo.database import Database
 from pymongo.errors import OperationFailure
 
 from apiserver.config_repo import config
+from apiserver.database.distinct_tags import TAGS_PARTIAL_FILTER, TAGS_PARTIAL_INDEX
 
 log = config.logger(__file__)
 
@@ -23,6 +24,15 @@ def _index(keys: _IndexKeys, **kwargs) -> IndexModel:
 
 # AttributedDocument._numeric_locale
 _NUMERIC_LOCALE = {"locale": "en_US", "numericOrdering": True}
+
+# The company-wide tags distinct runs against this one (see distinct_tags). The
+# full company_1_tags_1 is kept on purpose: it still serves the entity queries
+# filtered by tag
+_TAGS_PARTIAL = IndexModel(
+    [("company", 1), ("tags", 1)],
+    name=TAGS_PARTIAL_INDEX,
+    partialFilterExpression=TAGS_PARTIAL_FILTER,
+)
 
 
 # The indexes that `meta["indexes"]` of the models declare and the drops below rely
@@ -43,6 +53,7 @@ _INDEXES: Mapping[str, Sequence[IndexModel]] = {
         # already declared, built here so that the company_1_system_tags_1 drop
         # does not leave the system tags queries of an older db without an index
         _index([("company", 1), ("system_tags", 1), ("type", 1), ("last_update", 1)]),
+        _TAGS_PARTIAL,
     ),
     "model": (
         IndexModel(
@@ -54,6 +65,7 @@ _INDEXES: Mapping[str, Sequence[IndexModel]] = {
         _index([("company", 1), ("project", 1), ("created", -1), ("_id", 1)]),
         _index([("company", 1), ("last_update", -1), ("_id", 1)]),
         _index([("company", 1), ("project", 1), ("last_update", -1), ("_id", 1)]),
+        _TAGS_PARTIAL,
     ),
     "project": (
         _index([("company", 1), ("featured", 1), ("last_update", -1), ("_id", 1)]),
@@ -199,6 +211,9 @@ def migrate_backend(db: Database):
     Build the indexes that serve the default sorts of the task, model and project
     lists (including the numeric collation ones) and the queue lookup by task, and
     drop the task and model indexes that are no longer declared or used.
+
+    Also build the partial (company, tags) index of task and model that serves
+    the company-wide tags distinct.
 
     get_many appends the id to every ordering so that paging is stable, so only
     an index that ends with the id can return the entities in the requested

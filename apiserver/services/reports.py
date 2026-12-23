@@ -23,7 +23,10 @@ from apiserver.bll.task.utils import get_task_with_write_access
 from apiserver.database.model.model import Model
 from apiserver.service_repo.auth import Identity
 from apiserver.services.models import conform_model_data
-from apiserver.services.utils import process_include_subprojects, sort_tags_response
+from apiserver.services.utils import (
+    process_include_subprojects,
+    sort_and_limit_tags_response,
+)
 from apiserver.bll.organization import OrgBLL
 from apiserver.bll.project import ProjectBLL
 from apiserver.bll.task import TaskBLL, ChangeStatusRequest
@@ -432,4 +435,4 @@ def delete(call: APICall, company_id, request: DeleteReportRequest):
 @endpoint("reports.get_tags")
 def get_tags(call: APICall, company_id: str, _):
     tags = Task.objects(company=company_id, type=TaskType.report).distinct(field="tags")
-    call.result.data = sort_tags_response({"tags": tags})
+    call.result.data = sort_and_limit_tags_response({"tags": tags})

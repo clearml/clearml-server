@@ -93,4 +93,10 @@ class RedisManager(object):
         return connections[0].host
 
 
+# SCAN examines COUNT keys per call, and the default of 10 turns a scan over a
+# small keyspace into dozens of round trips - far more expensive than the single
+# blocking KEYS call it is meant to replace. Ask for a batch big enough that a scan
+# is one or two round trips while the server still stays responsive
+SCAN_COUNT = 1000
+
 redman = RedisManager(config.get("hosts.redis"))

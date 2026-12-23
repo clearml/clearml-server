@@ -4,6 +4,7 @@ from typing import Union, Sequence, Tuple
 from apiserver.apierrors import errors
 from apiserver.apimodels.organization import Filter
 from apiserver.bll.project import project_ids_with_children
+from apiserver.config_repo import config
 from apiserver.database.model.base import GetMixin
 from apiserver.database.model.task.task import TaskModelTypes, TaskModelNames
 from apiserver.database.utils import partition_tags
@@ -35,8 +36,25 @@ def get_tags_filter_dictionary(input_: Filter) -> dict:
     }
 
 
-def sort_tags_response(ret: dict) -> dict:
-    return {field: sorted(vals) for field, vals in ret.items()}
+def sort_and_limit_tags_response(ret: dict) -> dict:
+    """
+    Sort every tags field and cap the 'tags' field to
+    services.organization.tags.max_returned. 0 or less means no cap.
+
+    'system_tags' is never capped: the UI relies on it for archived, hidden,
+    pipeline and dataset filtering, and truncating it would silently break those
+    filters.
+    """
+    max_tags = config.get("services.organization.tags.max_returned", 0)
+
+    result = {}
+    for field, vals in ret.items():
+        tags = sorted(vals)
+        if max_tags > 0 and field == "tags":
+            tags = tags[:max_tags]
+        result[field] = tags
+
+    return result
 
 
 def conform_output_tags(call: APICall, documents: Union[dict, Sequence[dict]]):

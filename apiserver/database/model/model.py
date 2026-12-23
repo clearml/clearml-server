@@ -14,6 +14,7 @@ from apiserver.database.fields import (
     SafeSortedListField,
     SafeMapField,
 )
+from apiserver.database.distinct_tags import TAGS_PARTIAL_FILTER, TAGS_PARTIAL_INDEX
 from apiserver.database.model import AttributedDocument
 from apiserver.database.model.base import GetMixin
 from apiserver.database.model.metadata import MetadataItem
@@ -53,11 +54,22 @@ class Model(AttributedDocument):
             ("company", "project", "-last_update", "id"),
             ("company", "name"),
             ("company", "uri"),
-            # distinct queries support
+            # entity queries by tag. NOT used for the company-wide tags distinct:
+            # the tag fields are multikey, so no DISTINCT_SCAN is available and
+            # distinct falls back to fetching every matching document. That one
+            # is served by TAGS_PARTIAL_INDEX below instead.
             ("company", "tags"),
             ("company", "system_tags"),
             ("company", "project", "tags"),
             ("company", "project", "system_tags"),
+            # company-wide tags distinct: indexes only the documents that carry
+            # at least one tag, so the distinct no longer fetches the whole
+            # collection. Only usable by a query carrying TAGS_PARTIAL_FILTER.
+            {
+                "name": TAGS_PARTIAL_INDEX,
+                "fields": ["company", "tags"],
+                "partialFilterExpression": TAGS_PARTIAL_FILTER,
+            },
             ("company", "user"),
             ("company", "project", "user"),
             ("company", "framework"),

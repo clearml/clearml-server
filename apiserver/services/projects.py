@@ -43,7 +43,7 @@ from apiserver.services.utils import (
     conform_tag_fields,
     conform_output_tags,
     get_tags_filter_dictionary,
-    sort_tags_response,
+    sort_and_limit_tags_response,
 )
 
 org_bll = OrgBLL()
@@ -479,7 +479,9 @@ def get_project_tags(call: APICall, company, request: ProjectTagsRequest):
         filter_=get_tags_filter_dictionary(request.filter),
         projects=request.projects,
     )
-    call.result.data = sort_tags_response({"tags": tags, "system_tags": system_tags})
+    call.result.data = sort_and_limit_tags_response(
+        {"tags": tags, "system_tags": system_tags}
+    )
 
 
 @endpoint(
@@ -493,7 +495,7 @@ def get_task_tags(call: APICall, company, request: ProjectTagsRequest):
         filter_=get_tags_filter_dictionary(request.filter),
         projects=request.projects,
     )
-    call.result.data = sort_tags_response(ret)
+    call.result.data = sort_and_limit_tags_response(ret)
 
 
 @endpoint(
@@ -507,7 +509,7 @@ def get_model_tags(call: APICall, company, request: ProjectTagsRequest):
         filter_=get_tags_filter_dictionary(request.filter),
         projects=request.projects,
     )
-    call.result.data = sort_tags_response(ret)
+    call.result.data = sort_and_limit_tags_response(ret)
 
 
 @endpoint(

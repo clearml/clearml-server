@@ -33,7 +33,10 @@ from apiserver.services.tasks import (
     _hidden_query,
     conform_task_data,
 )
-from apiserver.services.utils import get_tags_filter_dictionary, sort_tags_response
+from apiserver.services.utils import (
+    get_tags_filter_dictionary,
+    sort_and_limit_tags_response,
+)
 from apiserver.utilities import json
 from apiserver.utilities.dicts import nested_get
 from apiserver.utilities.parameter_key_escaper import ParameterKeyEscaper
@@ -58,7 +61,7 @@ def get_tags(call: APICall, company, request: TagsRequest):
         for field, vals in tags.items():
             ret[field] |= vals
 
-    call.result.data = sort_tags_response(ret)
+    call.result.data = sort_and_limit_tags_response(ret)
 
 
 @endpoint("organization.get_user_companies")
