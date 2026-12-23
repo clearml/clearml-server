@@ -239,16 +239,16 @@ class TestModelsService(TestService):
         self.assertEqual([], res.frameworks)
 
     @unittest.skip(
-        """This test requires the following setting
-        CLEARML__services__async_urls_delete__fileserver__url_prefixes=["https://files.allegro-master.hosted.allegro.ai"
-        Check the test results in the logs of async_delete service
-        """
-    )
+     """This test requires the following setting
+     CLEARML__services__async_urls_delete__fileserver__url_prefixes=["https://files.example.com"]
+     Check the test results in the logs of async_delete service
+     """
+ )
     def test_delete_many_with_files(self):
         models = [
             self._create_model(
                 name=f"delete model test{idx}",
-                uri=f"https://files.allegro-master.hosted.allegro.ai/models/test{idx}.txt"
+                uri=f"https://files.example.com/models/test{idx}.txt"
             )
             for idx in range(2)
         ]
@@ -315,7 +315,7 @@ class TestModelsService(TestService):
         execution_model_id = self.create_temp(
             service="models",
             name="test",
-            uri="https://files.trains-master.hosted.allegro.ai/a.jpg",
+            uri="https://files.example.com/a.jpg",
             labels={},
         )
         task_id = self.create_temp(

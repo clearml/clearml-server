@@ -195,8 +195,11 @@ class TestTasksResetDelete(TestService):
         from apiserver.jobs.async_urls_delete import process_task_events_to_delete
 
         task = self.new_task()
-        debug_urls = self.send_debug_image_events(task)
-        plot_urls = self.send_plot_events(task)
+        # s3 urls are always scheduled. Fileserver urls are scheduled only when they
+        # match services.async_urls_delete.fileserver.url_prefixes, empty by default
+        url_prefix = f"s3://test-bucket/{task}/"
+        debug_urls = self.send_debug_image_events(task, url_prefix=url_prefix)
+        plot_urls = self.send_plot_events(task, url_prefix=url_prefix)
         expected_event_urls = debug_urls | plot_urls
 
         # Trigger the scheduling
@@ -406,8 +409,8 @@ class TestTasksResetDelete(TestService):
         self.send_batch(events)
         return {url1, url2}
 
-    def send_debug_image_events(self, task) -> Set[str]:
-        url_pattern = "url_{num}.txt"
+    def send_debug_image_events(self, task, url_prefix: str = "") -> Set[str]:
+        url_pattern = url_prefix + "url_{num}.txt"
         events = [
             self.create_event(
                 task,
@@ -420,10 +423,16 @@ class TestTasksResetDelete(TestService):
         self.send_batch(events)
         return set(ev["url"] for ev in events)
 
-    def send_plot_events(self, task) -> Set[str]:
+    def send_plot_events(
+        self, task, url_prefix: str = "https://files.example.com/"
+    ) -> Set[str]:
+        image_urls = [
+            url_prefix + "examples/XGBoost%20simple%20example.35abd481a6ea4a6a976c217e80191dcd/metrics/Feature%20importance/plot%20image/Feature%20importance_plot%20image_00000000.png",
+            url_prefix + "examples/XGBoost%20simple%20example.35abd481a6ea4a6a976c217e80191dcd/metrics/untitled%2000/plot%20image/untitled%2000_plot%20image_00000000.jpeg",
+        ]
         plots = [
-            '{"data": [], "layout": {"xaxis": {"visible": false, "range": [0, 640]}, "yaxis": {"visible": false, "range": [0, 514], "scaleanchor": "x"}, "margin": {"l": 0, "r": 0, "t": 64, "b": 0}, "images": [{"sizex": 640, "sizey": 514, "xref": "x", "yref": "y", "opacity": 1.0, "x": 0, "y": 514, "sizing": "contain", "layer": "below", "source": "https://files.community-master.hosted.allegro.ai/examples/XGBoost%20simple%20example.35abd481a6ea4a6a976c217e80191dcd/metrics/Feature%20importance/plot%20image/Feature%20importance_plot%20image_00000000.png"}], "showlegend": false, "title": "Feature importance/plot image", "name": null}}',
-            '{"data": [], "layout": {"xaxis": {"visible": false, "range": [0, 640]}, "yaxis": {"visible": false, "range": [0, 200], "scaleanchor": "x"}, "margin": {"l": 0, "r": 0, "t": 64, "b": 0}, "images": [{"sizex": 640, "sizey": 200, "xref": "x", "yref": "y", "opacity": 1.0, "x": 0, "y": 200, "sizing": "contain", "layer": "below", "source": "https://files.community-master.hosted.allegro.ai/examples/XGBoost%20simple%20example.35abd481a6ea4a6a976c217e80191dcd/metrics/untitled%2000/plot%20image/untitled%2000_plot%20image_00000000.jpeg"}], "showlegend": false, "title": "untitled 00/plot image", "name": null}}',
+            '{"data": [], "layout": {"xaxis": {"visible": false, "range": [0, 640]}, "yaxis": {"visible": false, "range": [0, 514], "scaleanchor": "x"}, "margin": {"l": 0, "r": 0, "t": 64, "b": 0}, "images": [{"sizex": 640, "sizey": 514, "xref": "x", "yref": "y", "opacity": 1.0, "x": 0, "y": 514, "sizing": "contain", "layer": "below", "source": "' + image_urls[0] + '"}], "showlegend": false, "title": "Feature importance/plot image", "name": null}}',
+            '{"data": [], "layout": {"xaxis": {"visible": false, "range": [0, 640]}, "yaxis": {"visible": false, "range": [0, 200], "scaleanchor": "x"}, "margin": {"l": 0, "r": 0, "t": 64, "b": 0}, "images": [{"sizex": 640, "sizey": 200, "xref": "x", "yref": "y", "opacity": 1.0, "x": 0, "y": 200, "sizing": "contain", "layer": "below", "source": "' + image_urls[1] + '"}], "showlegend": false, "title": "untitled 00/plot image", "name": null}}',
             '{"data": [{"y": ["lying", "sitting", "standing", "people", "backgroun"], "x": ["lying", "sitting", "standing", "people", "backgroun"], "z": [[758, 163, 0, 0, 23], [63, 858, 3, 0, 0], [0, 50, 188, 21, 35], [0, 22, 8, 40, 4], [12, 91, 26, 29, 368]], "type": "heatmap"}], "layout": {"title": "Confusion Matrix for iter 100", "xaxis": {"title": "Predicted value"}, "yaxis": {"title": "Real value"}}}',
         ]
         events = [
@@ -431,10 +440,7 @@ class TestTasksResetDelete(TestService):
             for iteration, plot_str in enumerate(plots)
         ]
         self.send_batch(events)
-        return {
-            "https://files.community-master.hosted.allegro.ai/examples/XGBoost%20simple%20example.35abd481a6ea4a6a976c217e80191dcd/metrics/Feature%20importance/plot%20image/Feature%20importance_plot%20image_00000000.png",
-            "https://files.community-master.hosted.allegro.ai/examples/XGBoost%20simple%20example.35abd481a6ea4a6a976c217e80191dcd/metrics/untitled%2000/plot%20image/untitled%2000_plot%20image_00000000.jpeg",
-        }
+        return set(image_urls)
 
     def create_event(self, task, type_, iteration, **kwargs) -> dict:
         return {
