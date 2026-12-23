@@ -176,6 +176,8 @@ def parse_args() -> dict:
         dest="show_all",
     )
     args = parser.parse_args()
+    if args.limit < 0:
+        parser.error("--limit must be 0 or more")
     return {"requeue": args.requeue, "limit": args.limit, "show_all": args.show_all}
 
 
