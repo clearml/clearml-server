@@ -132,7 +132,7 @@ def reap_completed_es_tasks(es: Elasticsearch):
         nodes = ",".join(
             sorted(str(node.base_url) for node in es.transport.node_pool.all())
         )
-        nodes_hash = hashlib.sha1(nodes.encode()).hexdigest()[:12]
+        nodes_hash = hashlib.sha1(nodes.encode(), usedforsecurity=False).hexdigest()[:12]
         if not redman.connection("apiserver").set(
             f"es_completed_tasks_reaped:{nodes_hash}", 1, ex=interval, nx=True
         ):
