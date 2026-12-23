@@ -3,12 +3,9 @@ import json
 import jinja2
 import hashlib
 
+import portalocker
 from pathlib import Path
 
-try:
-    import fcntl
-except ImportError:
-    import winfcntl as fcntl
 
 env = jinja2.Environment(
     loader=jinja2.FileSystemLoader(str(Path(__file__).parent)),
@@ -90,21 +87,16 @@ class Generator(object):
 
         # Use file locking to prevent race condition when multiple workers
         # try to generate files simultaneously during gunicorn startup
-        with lock_file.open("a") as lock_fd:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            try:
-                if self._use_md5:
-                    digest = self._calc_digest(errors)
-                    if digest_file.is_file():
-                        if digest_file.read_text() == digest:
-                            return
+        with portalocker.Lock(lock_file):
+            if self._use_md5:
+                digest = self._calc_digest(errors)
+                if digest_file.is_file():
+                    if digest_file.read_text() == digest:
+                        return
 
-                self._make_init(errors)
-                for (code, section_name), subcodes in errors.items():
-                    self._make_section(section_name, int(code), subcodes)
+            self._make_init(errors)
+            for (code, section_name), subcodes in errors.items():
+                self._make_section(section_name, int(code), subcodes)
 
-                if self._use_md5:
-                    digest_file.write_text(digest)
-
-            finally:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            if self._use_md5:
+                digest_file.write_text(digest)
