@@ -1,6 +1,5 @@
 syntax: glob
 .idea
-apierrors/errors
 static/build.json
 static/dashboard/node_modules
 static/webapp/node_modules
@@ -17,5 +16,6 @@ venv
 .mypy_cache
 dist
 code.tar.gz
-server/schema/services/_cache.json
-server/apierrors/errors/*
+apiserver/schema/services/_cache.json
+apiserver/schema/services/_cache.json.*.tmp
+apiserver/apierrors/errors/

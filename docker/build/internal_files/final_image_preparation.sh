@@ -10,6 +10,7 @@ apt-get install -y python3-setuptools python3-dev build-essential nginx gettext 
 python3 -m ensurepip
 python3 -m pip install --upgrade pip
 python3 -m pip install -r /opt/clearml/apiserver/requirements.txt
+( cd /opt/clearml && python3 -m apiserver.schema_cache_generator )
 mkdir -p /opt/clearml/log
 mkdir -p /opt/clearml/config
 ln -svf /dev/stdout /var/log/nginx/access.log
