@@ -1342,6 +1342,11 @@ class EventBLL(object):
         a record in mongo rather than an open request, so it can wait for as long as the
         deletion takes.
 
+        A chunk with no matching events is not handed to ES at all: it is counted first
+        with the same query, and only the chunks that match something start an ES task.
+        A deletion with nothing left to delete then finishes without a task to watch,
+        instead of holding a place among the deletions in flight until it is polled.
+
         If 'cutoff' is passed, only the events that it does not exclude are deleted
         """
         if op_ids is None:
@@ -1363,11 +1368,20 @@ class EventBLL(object):
 
         with translate_errors_context():
             for tasks in chunked_iter(task_ids, max_entities_per_delete):
+                body = {"query": get_task_events_query(tasks, cutoff)}
+                # one count over a chunk of entities, the same query as the deletion
+                if not count_company_events(
+                    es=self.es,
+                    company_id=company_id,
+                    event_type=EventType.all,
+                    body=body,
+                ).get("count"):
+                    continue
                 es_res = delete_company_events(
                     es=self.es,
                     company_id=company_id,
                     event_type=EventType.all,
-                    body={"query": get_task_events_query(tasks, cutoff)},
+                    body=body,
                     **params,
                 )
                 if op_id := es_res.get("task"):

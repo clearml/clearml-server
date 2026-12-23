@@ -855,7 +855,8 @@ def start_events_deletion(record: TaskEventsToDelete) -> bool:
         raise
 
     if not op_ids:
-        # nothing to delete, or the indices do not exist
+        # nothing to delete, or the indices do not exist: finished in this pass without
+        # an ES task, so it never takes a place under the in flight ceiling
         record.delete()
         log.info(f"No events to delete for entity_ids: {record.entity_ids}")
         return False
@@ -1385,9 +1386,11 @@ def drain_task_events_to_delete() -> int:
     and a record that may not start yet is not selected at all. So the drain touches
     each record at most once and then finds nothing.
 
-    The bound is for the records that finish in one pass (no events index, nothing to
-    delete): they never hold a place under the in flight ceiling, so it does not pace
-    them. Without it the url deletion phase would wait for all of those
+    The bound is for the records that are done in a single pass - the ones whose entities
+    have no events left own no ES task, so the in flight ceiling does not pace them and
+    there can be thousands of them queued, for example after a purge of projects whose
+    tasks reported nothing. Without it the url deletion phase would wait for the whole
+    backlog
     """
     reclaim_abandoned_event_deletions(datetime.utcnow())
 
