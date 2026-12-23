@@ -120,6 +120,32 @@ class TestTasksFiltering(TestService):
         ).tasks
         self.assertFalse(set(tasks).issubset({t.id for t in res}))
 
+    def test_hyperparam_values_pattern_is_a_value(self):
+        """
+        The search pattern is a regex value, never a field path of the task:
+        "$comment" would otherwise use each task's comment as the regex (here
+        ".*", matching every value), and "$$ROOT" failed the call
+        """
+        project = self.temp_project()
+        task = self.temp_task(project=project)
+        self.api.tasks.edit(task=task, comment=".*")
+        self.api.tasks.edit_hyper_params(
+            task=task,
+            hyperparams=[{"section": "Args", "name": "p", "type": "str", "value": "abc"}],
+        )
+
+        for pattern in ("$comment", "$$ROOT"):
+            with self.subTest(pattern):
+                res = self.api.projects.get_hyperparam_values(
+                    projects=[project], section="Args", name="p", pattern=pattern
+                )
+                self.assertEqual(res.total, 0)
+
+        res = self.api.projects.get_hyperparam_values(
+            projects=[project], section="Args", name="p", pattern="^ab"
+        )
+        self.assertEqual(res["values"], ["abc"])
+
     def temp_project(self, **kwargs) -> str:
         self.update_missing(
             kwargs,

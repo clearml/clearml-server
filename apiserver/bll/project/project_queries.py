@@ -201,7 +201,10 @@ class ProjectQueries:
             match_condition["$expr"] = {
                 "$regexMatch": {
                     "input": f"${key_path}.value",
-                    "regex": pattern,
+                    # $literal: inside $expr a string starting with "$" is a
+                    # field path, so the caller's pattern would otherwise read
+                    # another field of the task ("$comment") or fail ("$$ROOT")
+                    "regex": {"$literal": pattern},
                     "options": "i",
                 }
             }

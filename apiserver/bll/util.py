@@ -1,5 +1,6 @@
 import functools
 import itertools
+import re
 import string
 from concurrent.futures.thread import ThreadPoolExecutor
 from datetime import datetime
@@ -93,6 +94,28 @@ def update_project_time(project_ids: Union[str, Sequence[str]]):
     return Project.objects(id__in=project_ids).update(last_update=datetime.utcnow())
 
 
+# The format spec of a str / int / float / bool (the str.format mini-language):
+# [[fill]align][sign][z][#][0][width][grouping][.precision][type]. Every part is
+# a fixed character class, so matching is linear in the spec length
+_FORMAT_SPEC = re.compile(
+    r"(?P<head>(?:.?[<>=^])?[-+ ]?z?#?0?)(?P<width>\d*)(?P<grouping>[,_]?)"
+    r"(?:\.(?P<precision>\d+))?(?P<type>[bcdeEfFgGnosxX%]?)",
+    re.DOTALL,
+)
+
+
+def _capped(digits: str, limit: int) -> str:
+    """
+    A width / precision no larger than limit, compared by value: leading zeros
+    are kept as written, and the length check keeps int() away from a long run
+    of digits
+    """
+    significant = digits.lstrip("0")
+    if len(significant) > len(str(limit)) or int(significant or 0) > limit:
+        return str(limit)
+    return digits
+
+
 class SafeFormatter(string.Formatter):
     """A Formatter that limits output size and blocks attribute/item access.
 
@@ -134,33 +157,25 @@ class SafeFormatter(string.Formatter):
         return super().get_field(field_name, args, kwargs)
 
     def format_field(self, value, format_spec):
-        format_spec = self._sanitize_spec(format_spec)
+        # a date formats with strftime: bounded by the spec, and its digits are
+        # text, not a width
+        if not isinstance(value, datetime):
+            format_spec = self._sanitize_spec(format_spec)
         out = super().format_field(value, format_spec)
 
         return out
 
     def _sanitize_spec(self, spec):
-        # Parse a format spec roughly per PEP 3101:
-        #   [[fill]align][sign][#][0][width][,][.precision][type]
-        # We only care about width and precision numeric parts.
-        import re
-        m = re.match(
-            r"^(?P<head>.*?)(?P<width>\d+)?(?P<comma>,)?"
-            r"(?:\.(?P<precision>\d+))?(?P<type>[a-zA-Z%])?$",
-            spec,
-        )
+        """
+        The spec with its width and precision capped. Any other spec is passed
+        on unchanged, and one that is not a format spec is left for format() to
+        refuse
+        """
+        m = _FORMAT_SPEC.fullmatch(spec)
         if not m:
             return spec
-        width = m.group("width")
-        precision = m.group("precision")
-        if width and int(width) > self.max_width:
-            width = str(self.max_width)
-        if precision and int(precision) > self.max_precision:
-            precision = str(self.max_precision)
-        return (
-            (m.group("head") or "")
-            + (width or "")
-            + (m.group("comma") or "")
-            + (f".{precision}" if precision else "")
-            + (m.group("type") or "")
-        )
+        width = _capped(m["width"], self.max_width) if m["width"] else ""
+        result = m["head"] + width + m["grouping"]
+        if m["precision"] is not None:
+            result += "." + _capped(m["precision"], self.max_precision)
+        return result + m["type"]

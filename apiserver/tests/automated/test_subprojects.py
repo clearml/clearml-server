@@ -541,6 +541,57 @@ class TestSubProjects(TestService):
 
     delete_params = dict(can_fail=True, force=True)
 
+    def test_stats_filter_only_narrows(self):
+        """
+        include_stats_filter narrows the tasks the stats count: a filter on a
+        field the server already limits by (company, project, the active_users
+        user) is ANDed with that limit instead of replacing it, and a key that
+        is not a field is refused
+        """
+        own_user = self.api.users.get_current_user().user
+        other_user = self.api.auth.create_user(
+            company=own_user.company.id, name=db_id(), email=f"{db_id()}@stats.test"
+        ).id
+        self.defer(self.api.users.delete, user=other_user)
+
+        pr_id = self._temp_project(name=f"stats-filter-{db_id()}")
+        self._temp_task(project=pr_id)
+        self._temp_task(project=pr_id, client=self.api.impersonate(other_user))
+
+        def total(**kwargs) -> int:
+            (project,) = self.api.projects.get_all_ex(
+                id=[pr_id], include_stats=True, **kwargs
+            ).projects
+            return project.stats.active.total_tasks
+
+        self.assertEqual(total(), 2)
+        self.assertEqual(total(active_users=[own_user.id]), 1)
+        # a user filter does not replace the active_users limit
+        self.assertEqual(
+            total(
+                active_users=[own_user.id],
+                include_stats_filter={"user": {"any": {"exclude": ["no-such-user"]}}},
+            ),
+            1,
+        )
+        # nor a company / project filter the tenant and project limit
+        self.assertEqual(
+            total(
+                include_stats_filter={
+                    "company": {"any": {"exclude": ["no-such-company"]}},
+                    "project": {"any": {"exclude": ["no-such-project"]}},
+                }
+            ),
+            2,
+        )
+        # an ordinary field filter applies
+        self.assertEqual(total(include_stats_filter={"type": ["-testing"]}), 0)
+
+        for key in ("$where", "a.$b", "", "a..b"):
+            with self.subTest(key=key):
+                with self.api.raises(errors.bad_request.ValidationError):
+                    total(include_stats_filter={key: ["x"]})
+
     def _temp_project(self, name, client=None, **kwargs):
         return self.create_temp(
             "projects",
