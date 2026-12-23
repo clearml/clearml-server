@@ -7,7 +7,17 @@ from functools import partial
 from itertools import chain
 from pathlib import Path
 from time import sleep
-from typing import Sequence, Optional, Tuple, Mapping, TypeVar, Hashable, Generic
+from typing import (
+    Sequence,
+    Optional,
+    Tuple,
+    Mapping,
+    TypeVar,
+    Hashable,
+    Generic,
+    Dict,
+    Type,
+)
 from urllib.parse import urlparse
 
 import boto3
@@ -16,7 +26,7 @@ from azure.storage.blob import ContainerClient, PartialBatchErrorException
 from boltons.iterutils import bucketize, chunked_iter
 from furl import furl
 from google.cloud import storage as google_storage
-from mongoengine import Q
+from mongoengine import Q, Document
 from mypy_boto3_s3.service_resource import Bucket as AWSBucket
 
 from apiserver.bll.auth import AuthBLL
@@ -30,13 +40,24 @@ from apiserver.bll.task.task_cleanup import (
 from apiserver.config.info import get_default_company
 from apiserver.config_repo import config
 from apiserver.database import db
-from apiserver.database.model.task_events_to_delete import TaskEventsToDelete
+from apiserver.database.model.task_events_to_delete import (
+    TaskEventsToDelete,
+    TaskEventsDeleteStatus,
+)
 from apiserver.database.model.url_to_delete import UrlToDelete, StorageType, DeletionStatus
 
 log = config.logger(f"JOB-{Path(__file__).name}")
 conf = config.get("services.async_urls_delete")
 max_retries = conf.get("max_retries", 3)
 retry_timeout = timedelta(seconds=conf.get("retry_timeout_sec", 60))
+max_failed_records = conf.get("max_failed_records", 100000) or 0
+max_failed_check_interval = timedelta(
+    seconds=conf.get("max_failed_check_interval_sec", 600)
+)
+# how many are dropped in one pass, so that the sort behind it stays small. Not a
+# setting: the cap is what an operator decides, the pace of getting down to it is not
+max_failed_trim_batch = 1000
+pending_url_statuses = [s for s in DeletionStatus if s != DeletionStatus.failed]
 storage_bll = StorageBLL()
 event_bll = EventBLL()
 
@@ -179,6 +200,106 @@ def delete_urls(urls_query: Q, storage: Storage):
             missing_ids = ids_to_delete - deleted_ids - failed_ids
             if missing_ids:
                 mark_retry_failed(list(missing_ids), "Not succeeded")
+
+
+# keyed by collection: the loop goes over both queues back to back, and a single
+# timestamp would let the first call close the window on the second one for good
+_failed_records_checked: Dict[str, datetime] = {}
+
+
+def mark_stranded_records(
+    model: Type[Document], pending_statuses: Sequence[Optional[str]], failed_status: str
+) -> int:
+    """
+    Mark as failed the pending records that used up their attempts. The worker skips
+    them on retry_count, so without this they are neither retried nor counted as failed.
+    They come from a crash between the two writes of the older failure path, from two
+    instances racing on the same record, or from max_retries being lowered.
+    Idempotent, and served by the (status, retry_count) index of both queues
+    """
+    return model.objects(
+        status__in=list(pending_statuses), retry_count__gte=max_retries
+    ).update(status=failed_status)
+
+
+def trim_failed_records(model: Type[Document], failed_status: str, name: str) -> None:
+    """
+    Keep the failed records of one of the deletion queues from growing without end.
+
+    A failed record is kept on purpose: its entities are already gone, so it is the only
+    thing that says their events or their files were never removed, and an operator can
+    find them. But nothing removes them either, and if something fails persistently they
+    accumulate for as long as that lasts.
+
+    So they are capped rather than trimmed by age: the newest are the ones an operator can
+    still act on, and dropping the oldest loses the least. Logged as an error, because a
+    queue at the cap means both that something has been failing for a long time and that
+    we are now discarding the evidence of it.
+    """
+    if max_failed_records <= 0:
+        return
+
+    excess = model.objects(status=failed_status).count() - max_failed_records
+    if excess <= 0:
+        return
+
+    # a bounded slice per pass rather than the whole excess at once: neither queue is
+    # indexed on (status, created), so the sort is served from memory, and mongo keeps
+    # only the limit in it. With the check interval gate this removes at most
+    # max_failed_trim_batch per max_failed_check_interval (about 144k a day at the
+    # defaults), so a queue far over the cap takes a while to converge
+    ids = [
+        r.id
+        for r in model.objects(status=failed_status)
+        .order_by("created")
+        .only("id")
+        .limit(min(excess, max_failed_trim_batch))
+    ]
+    if not ids:
+        return
+
+    removed = model.objects(id__in=ids).delete()
+    log.error(
+        f"{name}: more than {max_failed_records} failed records, dropped the {removed} "
+        f"oldest. Their events or files were never deleted and there is no longer a "
+        f"record of them - something has been failing for a long time"
+    )
+
+
+def housekeep_failed_records(
+    model: Type[Document],
+    pending_statuses: Sequence[Optional[str]],
+    failed_status: str,
+    name: str,
+) -> None:
+    """
+    Mark the stranded records of one of the deletion queues as failed, then cap the
+    failed ones. In this order, so that the newly marked ones are capped too
+    """
+    # per process rather than held in redis, unlike the ES task reap: there are few
+    # instances of this service and both steps are idempotent and capped, so two of them
+    # doing it in the same minute costs one extra count. What it is worth avoiding is a
+    # count on every pass of a loop that spins every few seconds
+    collection = model._get_collection_name()
+    now = datetime.utcnow()
+    if (last_checked := _failed_records_checked.get(collection)) and (
+        now - last_checked < max_failed_check_interval
+    ):
+        return
+    _failed_records_checked[collection] = now
+
+    try:
+        marked = mark_stranded_records(model, pending_statuses, failed_status)
+        if marked:
+            log.warning(
+                f"{name}: marked as failed {marked} records that used up their "
+                f"{max_retries} attempts without being marked"
+            )
+        trim_failed_records(model, failed_status, name)
+    except Exception as ex:
+        # housekeeping, not the work: a failure here must not take the service down and
+        # stop every deletion with it
+        log.exception(f"Failed the housekeeping of the failed {name}: {ex}")
 
 
 class FileserverStorage(Storage):
@@ -574,7 +695,7 @@ def process_task_events_to_delete():
     """
     now = datetime.utcnow()
     record = TaskEventsToDelete.objects(
-        Q(status="created")
+        Q(status=TaskEventsDeleteStatus.created)
         & Q(retry_count__lt=max_retries)
         & (
             Q(last_failure_time__exists=False)
@@ -628,16 +749,28 @@ def process_task_events_to_delete():
             f"scheduled {len(event_urls)} URLs for external deletion"
         )
     except Exception as ex:
-        log.warning(
-            f"Failed to process event cleanup for entity_ids {record.entity_ids}: {ex}"
-        )
+        # a single update, so that no record is left with its attempts used up and its
+        # status still created. The status is written only on giving up: writing
+        # created otherwise could overwrite the failed set by another instance.
+        # record.retry_count is the value read when the record was fetched, hence + 1
+        give_up = record.retry_count + 1 >= max_retries
         record.update(
+            **({"status": TaskEventsDeleteStatus.failed} if give_up else {}),
             inc__retry_count=1,
             last_failure_time=datetime.utcnow(),
             last_failure_reason=str(ex),
         )
-        if record.retry_count + 1 >= max_retries:
-            record.update(status="failed")
+        if give_up:
+            log.error(
+                f"Giving up on the events deletion for company {record.company} "
+                f"entity_ids {record.entity_ids} after {record.retry_count + 1} "
+                f"attempts, their events stay in ES. Last failure: {ex}"
+            )
+        else:
+            log.warning(
+                f"Failed to process event cleanup for entity_ids "
+                f"{record.entity_ids}: {ex}"
+            )
 
     return True
 
@@ -652,13 +785,28 @@ def run_delete_loop(fileserver_host: str):
         StorageType.gs: GoogleCloudStorage,
     }
     while True:
+        housekeep_failed_records(
+            TaskEventsToDelete,
+            pending_statuses=[TaskEventsDeleteStatus.created, None],
+            failed_status=TaskEventsDeleteStatus.failed,
+            name="events deletions",
+        )
+        housekeep_failed_records(
+            UrlToDelete,
+            pending_statuses=[*pending_url_statuses, None],
+            failed_status=DeletionStatus.failed,
+            name="url deletions",
+        )
+
         # Phase 1: Process pending event collection and deletion
         process_task_events_to_delete()
 
         # Phase 2: Process pending URL deletions from storage
         now = datetime.utcnow()
+        # the pending statuses (None is a missing one) rather than "not failed", so that the
+        # status index can give the retry_count order of the pick below
         urls_query = (
-            Q(status__ne=DeletionStatus.failed)
+            Q(status__in=[*pending_url_statuses, None])
             & Q(retry_count__lt=max_retries)
             & (
                 Q(last_failure_time__exists=False)
