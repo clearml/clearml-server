@@ -1282,6 +1282,19 @@ class EventBLL(object):
 
         return params
 
+    @staticmethod
+    def _scheduled_delete_batch_size() -> int:
+        """
+        The most entities that one scheduled events deletion passes to ES. Scheduled
+        delete_by_query calls are not waited for, so all the calls of one deletion run
+        in ES at once, each at max_async_deleted_events_per_sec: split into batches of
+        100, a deletion of 10000 entities ran at 100 times the configured rate.
+        A non positive setting falls back to the default, and the batch is never
+        smaller than the 100 of a waited deletion
+        """
+        value = config.get("services.events.max_entities_per_scheduled_delete", 10000)
+        return max(value if value and value > 0 else 10000, 100)
+
     def delete_task_events(
         self,
         company_id,
@@ -1312,7 +1325,7 @@ class EventBLL(object):
                 wait_for_delete or len(task_ids) < 100
             )
             if count_before_deciding:
-                # counted in the same chunks as the deletion below
+                # counted in chunks of 100, the batch of a waited deletion
                 try:
                     total = sum(
                         self.events_iterator.count_task_events(
@@ -1333,7 +1346,11 @@ class EventBLL(object):
                 else:
                     async_delete = self._exceeds_sync_delete_limits(total)
             refresh = self._refresh_on_delete(entity_deleted)
-            for tasks in chunked_iter(task_ids, 100):
+            # a waited deletion runs its calls one after the other, so its batch size
+            # does not change the rate. A scheduled one is not waited for: its calls
+            # all run in ES at once, so it goes out in as few calls as possible
+            batch_size = self._scheduled_delete_batch_size() if async_delete else 100
+            for tasks in chunked_iter(task_ids, batch_size):
                 es_req = {"query": {"terms": {"task": tasks}}}
                 es_res = delete_company_events(
                     es=self.es,
