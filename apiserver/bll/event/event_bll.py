@@ -1251,13 +1251,32 @@ class EventBLL(object):
         return True
 
     @staticmethod
-    def _get_events_deletion_params(async_delete: bool) -> dict:
+    def _refresh_on_delete(entity_deleted: bool) -> bool:
+        """
+        Whether a deletion that the caller waits for refreshes the indices. Never for the
+        events of a deleted task or model: nothing can read them anymore. Read per call,
+        like refresh_on_add, so that it can be turned off on a struggling cluster
+        """
+        if entity_deleted:
+            return False
+
+        return config.get("services.events.refresh_on_delete", True)
+
+    @staticmethod
+    def _get_events_deletion_params(async_delete: bool, *, refresh: bool) -> dict:
         # one rate for both branches. ES accepts only a positive rate (or -1), so 0 or
         # less omits it. Throttled only while async_events_delete is on: with it off a
         # too large deletion cannot be scheduled and would be waited for at this rate
         # (async_delete is only ever set while it is on)
         rps = config.get("services.events.max_async_deleted_events_per_sec", 10000)
-        params = {"wait_for_completion": False} if async_delete else {"refresh": True}
+        params = {}
+        if async_delete:
+            # nothing waits to read the result
+            params["wait_for_completion"] = False
+        elif refresh:
+            # the deletion runs over events-*-<company>*, so this refreshes every
+            # event index of the company however few events were removed
+            params["refresh"] = True
         if rps and rps > 0 and async_task_events_delete:
             params["requests_per_second"] = rps
 
@@ -1269,10 +1288,14 @@ class EventBLL(object):
         task_ids: Union[str, Sequence[str]],
         wait_for_delete: bool,
         model=False,
+        *,
+        entity_deleted: bool = False,
     ):
         """
         Delete task events. No check is done for tasks write access
         so it should be checked by the calling code
+        entity_deleted: the task or model itself is being deleted, so its events cannot be
+        read anymore and the indices are never refreshed for them
         Return the number of deleted events, or the number of events being deleted if the
         deletion was too large to wait for and was scheduled instead. None if it was
         scheduled without being counted, or because the count failed
@@ -1309,6 +1332,7 @@ class EventBLL(object):
                     total, async_delete = None, True
                 else:
                     async_delete = self._exceeds_sync_delete_limits(total)
+            refresh = self._refresh_on_delete(entity_deleted)
             for tasks in chunked_iter(task_ids, 100):
                 es_req = {"query": {"terms": {"task": tasks}}}
                 es_res = delete_company_events(
@@ -1316,7 +1340,7 @@ class EventBLL(object):
                     company_id=company_id,
                     event_type=EventType.all,
                     body=es_req,
-                    **self._get_events_deletion_params(async_delete),
+                    **self._get_events_deletion_params(async_delete, refresh=refresh),
                 )
                 if not async_delete:
                     deleted += es_res.get("deleted", 0)
@@ -1390,7 +1414,10 @@ class EventBLL(object):
                 company_id=company_id,
                 event_type=EventType.task_log,
                 body=es_req,
-                **self._get_events_deletion_params(async_delete),
+                # the task survives and its log is read back after the clear
+                **self._get_events_deletion_params(
+                    async_delete, refresh=self._refresh_on_delete(entity_deleted=False)
+                ),
             )
             if async_delete:
                 return total

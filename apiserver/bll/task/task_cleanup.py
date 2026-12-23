@@ -259,6 +259,8 @@ def delete_task_events_and_collect_urls(
     wait_for_delete: bool,
     collect_urls: bool,
     model=False,
+    *,
+    entity_deleted: bool,
 ) -> Set[str]:
     """Always deletes events from ES (cheap bulk delete-by-query).
     Only scrolls debug-image + plot events to collect their URLs when
@@ -276,7 +278,11 @@ def delete_task_events_and_collect_urls(
         ) | collect_plot_image_urls(company, task_ids)
 
     event_bll.delete_task_events(
-        company, task_ids, model=model, wait_for_delete=wait_for_delete
+        company,
+        task_ids,
+        model=model,
+        wait_for_delete=wait_for_delete,
+        entity_deleted=entity_deleted,
     )
 
     return event_urls

@@ -280,6 +280,7 @@ def _delete_tasks(
             task_ids=task_ids,
             wait_for_delete=False,
             collect_urls=delete_external_artifacts,
+            entity_deleted=True,
         )
         if delete_external_artifacts:
             urls.update(event_urls)
@@ -369,6 +370,7 @@ def _delete_models(
             model=True,
             wait_for_delete=False,
             collect_urls=delete_external_artifacts,
+            entity_deleted=True,
         )
         if delete_external_artifacts:
             urls.update(event_urls)

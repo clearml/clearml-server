@@ -618,6 +618,7 @@ def _delete_model_events(
             model=True,
             wait_for_delete=sync_delete,
             collect_urls=delete_external_artifacts,
+            entity_deleted=True,
         )
         if delete_external_artifacts and event_urls:
             schedule_for_delete(
