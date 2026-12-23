@@ -95,6 +95,7 @@ def delete_runs(call: APICall, company_id: str, request: DeleteRunsRequest):
                 tasks=tasks,
                 delete_external_artifacts=True,
                 sync_delete=True,
+                entity_deleted=True,
             )
 
     call.result.data = dict(succeeded=succeeded, failed=failures)

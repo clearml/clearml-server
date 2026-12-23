@@ -1068,7 +1068,14 @@ def _delete_task_events(
     delete_external_artifacts: bool,
     sync_delete: bool = False,
     return_file_urls: bool = False,
+    *,
+    entity_deleted: bool,
 ):
+    """
+    entity_deleted: the tasks themselves were deleted, not reset, so their events cannot be
+    read anymore and are deleted without refreshing the indices. The output models deleted
+    with them are gone either way
+    """
     if not tasks:
         return
     task_ids = list(tasks)
@@ -1136,6 +1143,7 @@ def _delete_task_events(
             task_ids=task_ids,
             wait_for_delete=sync_delete,
             collect_urls=collect_urls,
+            entity_deleted=entity_deleted,
         )
         if deleted_model_ids:
             event_urls.update(
@@ -1145,6 +1153,7 @@ def _delete_task_events(
                     model=True,
                     wait_for_delete=sync_delete,
                     collect_urls=collect_urls,
+                    entity_deleted=True,
                 )
             )
         if delete_external_artifacts and event_urls:
@@ -1177,6 +1186,7 @@ def reset(call: APICall, company_id, request: ResetRequest):
         delete_external_artifacts=request.delete_external_artifacts,
         sync_delete=True,
         return_file_urls=request.return_file_urls,
+        entity_deleted=False,
     )
     res = ResetResponse(
         **updates,
@@ -1224,6 +1234,7 @@ def reset_many(call: APICall, company_id, request: ResetManyRequest):
         delete_external_artifacts=request.delete_external_artifacts,
         sync_delete=False,
         return_file_urls=request.return_file_urls,
+        entity_deleted=False,
     )
 
     call.result.data_model = ResetManyResponse(
@@ -1334,6 +1345,7 @@ def delete(call: APICall, company_id, request: DeleteRequest):
             delete_external_artifacts=request.delete_external_artifacts,
             sync_delete=True,
             return_file_urls=request.return_file_urls,
+            entity_deleted=True,
         )
         _reset_cached_tags(company_id, projects=[task.project] if task.project else [])
     call.result.data = dict(
@@ -1382,6 +1394,7 @@ def delete_many(call: APICall, company_id, request: DeleteManyRequest):
                 delete_external_artifacts=request.delete_external_artifacts,
                 sync_delete=False,
                 return_file_urls=request.return_file_urls,
+                entity_deleted=True,
             )
         _reset_cached_tags(company_id, projects=list(projects))
 

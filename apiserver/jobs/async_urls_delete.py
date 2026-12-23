@@ -599,6 +599,9 @@ def process_task_events_to_delete():
             model=record.model,
             wait_for_delete=False,
             collect_urls=True,
+            # nothing waits on the worker: for a reset task the caller returned
+            # when the deletion was scheduled, so the indices are not refreshed
+            entity_deleted=True,
         )
 
         if event_urls:
