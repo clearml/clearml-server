@@ -1,0 +1,70 @@
+[project]
+name = "clearml-server"
+# The release number, kept equal to __version__ in version.py
+version = "2.6.0"
+description = "ClearML server (apiserver and fileserver) dependencies"
+requires-python = ">=3.11"
+dependencies = [
+    "attrs>=22.1.0,<23",
+    "azure-storage-blob>=12.13.1",
+    "bcrypt>=3.1.4",
+    "boltons>=19.1.0",
+    "boto3>=1.26",
+    "boto3-stubs[s3]>=1.26",
+    "certifi>=2026.10.23",
+    "clearml-agent>=1.5.2",
+    "cryptography>=50.0.1",
+    "dpath>=1.4.2,<2.0",
+    "elasticsearch==8.19.3",
+    "fastjsonschema>=2.8",
+    "flask-compress>=1.23",
+    "flask-cors>=3.0.5",
+    "flask>=2.3.3",
+    "furl>=2.0.0",
+    "google-cloud-storage>=2.8.0",
+    "gunicorn>=23.0.0",
+    "humanfriendly>=4.17",
+    "jinja2",
+    "jsonmodels>=2.3",
+    "jsonschema>=2.6.0",
+    "luqum>=0.10.0",
+    "mongoengine==0.29.1",
+    "nested-dict>=1.61",
+    "packaging==24.2",
+    "portalocker==3.2.0",
+    "psutil>=5.6.5",
+    "pyhocon>=0.3.51",
+    "pyjwt>=2.15.1",
+    "pymongo==4.18.3",
+    "python-rapidjson>=0.6.3",
+    "redis==7.0.1",
+    "requests>=2.13.0",
+    "semantic-version>=2.8.3,<3",
+    "setuptools>=78.1.1",
+    "six",
+    "validators>=0.12.4",
+    "urllib3>=2.8.0",
+    "werkzeug>=3.0.1",
+]
+
+[tool.uv]
+# clearml-agent requires virtualenv, but the server only uses its API client
+# (clearml_agent.backend_api.Session in fileserver/auth.py), which does not
+# need it, so it is left out
+override-dependencies = ["virtualenv ; python_version < '0'"]
+# clearml-agent >=3.0.2 caps setuptools<82; without the floor the universal
+# lock picks the newest setuptools and falls back to clearml-agent 2.x
+# (psutil<7.1)
+constraint-dependencies = ["clearml-agent>=3"]
+
+[dependency-groups]
+dev = [
+    "ansicolors>=1.1.8",
+    "autoflake>=2.3.1",
+    "autopep8>=2.3.2",
+    "black>=25.9.0",
+    "clearml>=2.1.6",
+    "pynose>=1.5.5",
+    "pytest>=9.0.3",
+    "yamlreader>=3.0.4",
+]
