@@ -62,6 +62,7 @@ from apiserver.es_factory import (
     get_es_task_progress,
     reap_completed_es_tasks,
 )
+from apiserver.mongo.initialize.token_secret import TokenSecretNotReady
 from apiserver.utilities.dicts import nested_get
 
 log = config.logger(f"JOB-{Path(__file__).name}")
@@ -141,6 +142,13 @@ def mark_retry_failed(ids: Sequence[str], reason: str):
     )
 
 
+def mark_retry_later(ids: Sequence[str], reason: str):
+    """Retry after the retry timeout without counting it against the retries"""
+    UrlToDelete.objects(id__in=ids).update(
+        last_failure_time=datetime.utcnow(), last_failure_reason=reason,
+    )
+
+
 def mark_failed(query: Q, reason: str):
     UrlToDelete.objects(query).update(
         status=DeletionStatus.failed,
@@ -204,6 +212,10 @@ def delete_urls(urls_query: Q, storage: Storage):
 
         try:
             client = storage.get_client(base, urls)
+        except TokenSecretNotReady as ex:
+            mark_retry_later([url.id for url in urls], reason=str(ex))
+            log.warning(str(ex))
+            continue
         except Exception as ex:
             failed = [url.id for url in urls]
             mark_retry_failed(failed, reason=str(ex))

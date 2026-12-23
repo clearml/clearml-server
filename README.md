@@ -127,6 +127,50 @@ The **ClearML Server** provides a few additional useful features, which can be m
 * [Web login authentication](https://clear.ml/docs/latest/docs/deploying_clearml/clearml_server_config#web-login-authentication)
 * [Non-responsive experiments watchdog](https://clear.ml/docs/latest/docs/deploying_clearml/clearml_server_config#non-responsive-task-watchdog)  
 
+## Securing the server: token signing key <a name="token-secret"></a>
+
+The apiserver signs the login tokens with a key (`secure.auth.token_secret`). Previous versions used a default key. 
+We recommend replacing it (see [#321](https://github.com/clearml/clearml-server/issues/321)).
+
+**New installations**: when the apiserver first starts on an empty database, it generates a random key and stores 
+it in the database. Nothing has to be configured. This also applies when an explicit key is set: the stored key 
+is used if the explicit one is later removed.
+
+**Existing installations** keep the key they used so far, so that upgrading does not log anybody out. This includes a 
+database populated before the first start of this version, e.g. with the data tool or `mongorestore` into a fresh 
+MongoDB. While that key is a published one (the default `secure.conf`, an older default, or the public helm chart 
+value), the apiserver logs a warning on every start. To replace it, either:
+
+* Let the server generate a key: set `CLEARML__secure__auth__generate_token_secret: "true"` on every apiserver 
+  container. The key is generated and stored on the next start, and the setting does nothing once a key is stored.
+* Or set an explicit key, e.g. the output of `openssl rand -hex 32`, as `CLEARML__secure__auth__token_secret` on 
+  **both** the `apiserver` and the `async_delete` containers (and on every replica). An explicit key takes precedence 
+  over a stored one.
+
+Then restart all the apiserver and async_delete containers together. All users have to log in again. SDK and agent 
+clients that use access keys get new tokens by themselves.
+
+The fileserver caches the tokens it validated in Redis, so a token validated before the change stays accepted by the 
+fileserver until `fileserver.auth.tokens_cache_threshold_sec` (12 hours by default) has passed. To cut that short, 
+delete the `token_*` keys in the fileserver's Redis database (db 8 by default), e.g. 
+`redis-cli -n 8 --scan --pattern 'token_*' | xargs -r redis-cli -n 8 del`.
+
+**Helm**: the public chart sets `clearml.secureAuthTokenSecret` to a published value. On a new installation it is 
+ignored and a key is generated; on an existing one it keeps working with a warning until it is replaced as above.
+
+**Rotating the key**: set a new explicit key, or delete the stored one 
+(`db.settings.deleteOne({_id: "secure.auth.token_secret"})` in the `backend` database) and start with 
+`generate_token_secret` enabled. Restart as above.
+
+**Notes**:
+* Downgrading to a version before this change brings back the published key (or the configured one). The stored key 
+  is kept and used again after upgrading.
+* Restoring a database backup taken before this change (e.g. `mongorestore --drop`) removes the stored key, and 
+  the server falls back to the published key with a warning. Enable `generate_token_secret` or set an explicit key 
+  afterwards. A data directory restored before the first start of this version is an existing installation.
+* `python -m apiserver.tools token generate` uses the configured key, or the one stored in the database, so it needs 
+  access to MongoDB.
+
 ## Restarting ClearML Server
 
 To restart the **ClearML Server**, you must first stop the containers, and then restart them.

@@ -23,6 +23,7 @@ from apiserver.mongo.initialize import (
     check_mongo_empty,
     get_last_server_version,
 )
+from apiserver.mongo.initialize.token_secret import init_token_secret
 from apiserver.server_init.request_handlers import RequestHandlers
 from apiserver.service_repo import ServiceRepo
 from apiserver.sync import distributed_lock
@@ -97,6 +98,7 @@ class AppSequence:
                 info.es_connection_error = True
 
             empty_db = check_mongo_empty()
+            init_token_secret(empty_db)
             if (
                 upgrade_monitoring
                 and not empty_db

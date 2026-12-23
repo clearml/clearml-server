@@ -9,6 +9,7 @@ from apiserver.database.model import DbModelMixin
 
 class SettingKeys:
     server__uuid = "server.uuid"
+    secure__auth__token_secret = "secure.auth.token_secret"
 
 
 class Settings(DbModelMixin, Document):
