@@ -488,6 +488,9 @@ class EventBLL(object):
         compression_threshold: int,
     ):
         for event in plot_events:
+            # plot_data is written only by the server compression below. A client-supplied
+            # value would reach the ES binary field and the read path unchecked
+            event.pop(PlotFields.plot_data, None)
             validate = validate_json and not event.pop("skip_validation", False)
             plot_str = event.get(PlotFields.plot_str)
             if not plot_str:
