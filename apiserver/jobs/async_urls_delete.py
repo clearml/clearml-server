@@ -20,9 +20,11 @@ from mongoengine import Q
 from mypy_boto3_s3.service_resource import Bucket as AWSBucket
 
 from apiserver.bll.auth import AuthBLL
+from apiserver.bll.event import EventBLL
 from apiserver.bll.storage import StorageBLL
 from apiserver.bll.task.task_cleanup import (
-    delete_task_events_and_collect_urls,
+    collect_debug_image_urls,
+    collect_plot_image_urls,
     schedule_for_delete,
 )
 from apiserver.config.info import get_default_company
@@ -36,6 +38,7 @@ conf = config.get("services.async_urls_delete")
 max_retries = conf.get("max_retries", 3)
 retry_timeout = timedelta(seconds=conf.get("retry_timeout_sec", 60))
 storage_bll = StorageBLL()
+event_bll = EventBLL()
 
 
 def mark_retry_failed(ids: Sequence[str], reason: str):
@@ -588,21 +591,17 @@ def process_task_events_to_delete():
     )
 
     try:
-        # The async path is entered only when external-artifact deletion
-        # was requested by the original caller — so the worker always
-        # collects URLs (heavy ES scroll) AND schedules them. Sync-only
-        # callers that don't want external artifacts deleted bypass this
-        # queue entirely (see project_cleanup / services/tasks / services/models).
-        event_urls = delete_task_events_and_collect_urls(
-            company=record.company,
-            task_ids=record.entity_ids,
-            model=record.model,
-            wait_for_delete=False,
-            collect_urls=True,
-            # nothing waits on the worker: for a reset task the caller returned
-            # when the deletion was scheduled, so the indices are not refreshed
-            entity_deleted=True,
-        )
+        # The queue is entered only when the original caller asked for the external
+        # artifacts deletion, so the urls are always collected here and always
+        # scheduled. The order matters: the urls live in the events, so they are made
+        # durable BEFORE the events are deleted. Scheduling them after the deletion
+        # means that a worker killed in between, or a failure in schedule_for_delete,
+        # leaves a retry that collects from an index whose events are already gone:
+        # an empty url set, and the files are never deleted. schedule_for_delete is
+        # idempotent per url, so scheduling them again on a retry is harmless
+        event_urls = collect_debug_image_urls(
+            record.company, record.entity_ids
+        ) | collect_plot_image_urls(record.company, record.entity_ids)
 
         if event_urls:
             schedule_for_delete(
@@ -612,6 +611,16 @@ def process_task_events_to_delete():
                 urls=event_urls,
                 can_delete_folders=False,
             )
+
+        event_bll.delete_task_events(
+            record.company,
+            record.entity_ids,
+            model=record.model,
+            wait_for_delete=False,
+            # nothing waits on the worker: for a reset task the caller returned
+            # when the deletion was scheduled, so the indices are not refreshed
+            entity_deleted=True,
+        )
 
         record.delete()
         log.info(

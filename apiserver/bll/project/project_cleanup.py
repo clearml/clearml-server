@@ -262,12 +262,20 @@ def _delete_tasks(
     async_events_collection = config.get(
         "services.async_urls_delete.events_async", True
     )
-    # Events are ALWAYS deleted from ES. The async path is taken only
-    # when external-artifact deletion was requested (worker collects +
-    # schedules URLs unconditionally). Otherwise we go sync and skip
-    # the heavy URL-collection ES scroll unless we actually need URLs —
-    # project.delete has no return_file_urls flag, so we only collect
-    # when delete_external_artifacts is True.
+
+    # The tasks are deleted first, and the events only afterwards. Scheduling the
+    # events deletion before it would make the intent durable in mongo while the
+    # tasks are still there, so a failure of the delete below, or a crash before it,
+    # would leave the service deleting the events of tasks that still exist, for as
+    # long as the queue record lives. The cost, as in tasks.delete: if the events
+    # deletion below fails, the tasks are already gone and nothing retries it
+    deleted = tasks.delete()
+
+    # Events are ALWAYS deleted from ES. The async path is taken only when the
+    # external artifacts deletion was requested, and then the service collects and
+    # schedules the urls itself. Otherwise inline, with the heavy url collection
+    # scroll skipped unless the urls are actually needed: project.delete has no
+    # return_file_urls flag, so they are needed only when the artifacts are deleted
     if delete_external_artifacts and async_events_collection:
         schedule_task_events_for_delete(
             company=company,
@@ -284,8 +292,6 @@ def _delete_tasks(
         )
         if delete_external_artifacts:
             urls.update(event_urls)
-
-    deleted = tasks.delete()
 
     return deleted, urls
 
@@ -353,9 +359,11 @@ def _delete_models(
     async_events_collection = config.get(
         "services.async_urls_delete.events_async", True
     )
-    # See _delete_tasks above for the rationale: events always deleted,
-    # async only when external-artifact deletion was requested, URL
-    # collection skipped on sync paths that don't need them.
+
+    # See _delete_tasks above for the rationale, including why the models are
+    # deleted before their events and not after
+    deleted = models.delete()
+
     if delete_external_artifacts and async_events_collection:
         schedule_task_events_for_delete(
             company=company,
@@ -374,7 +382,5 @@ def _delete_models(
         )
         if delete_external_artifacts:
             urls.update(event_urls)
-
-    deleted = models.delete()
 
     return deleted, urls
