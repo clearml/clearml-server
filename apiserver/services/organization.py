@@ -415,7 +415,7 @@ def download_for_get_all(call: APICall, company, request: DownloadForGetAllReque
 @endpoint("organization.get_project_workloads")
 def get_project_workloads(call: APICall, company, request: GetProjectWorkloadsRequest):
     if missing := set(request.projects).difference(
-        Project.objects(company=company, id__in=request.projects).scalar("id")
+        Project.objects(company__in=[company, None, ""], id__in=request.projects).scalar("id")
     ):
         raise errors.bad_request.InvalidProjectId(ids=list(missing))
 
