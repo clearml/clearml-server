@@ -64,6 +64,11 @@ class AppSequence:
         self.app.config["JSONIFY_PRETTYPRINT_REGULAR"] = config.get(
             "apiserver.pretty_json"
         )
+        # werkzeug rejects a larger Content-Length with 413 and stops reading a
+        # chunked body at the limit
+        max_size_mb = config.get("apiserver.request.max_size_mb", 0)
+        if max_size_mb > 0:
+            self.app.config["MAX_CONTENT_LENGTH"] = int(max_size_mb * 1024 * 1024)
 
     @staticmethod
     def _get_db_instance_key() -> str:
