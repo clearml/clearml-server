@@ -9,10 +9,11 @@ from typing import Tuple, Optional
 
 from boltons.iterutils import first
 from elasticsearch import AuthorizationException, Elasticsearch, NotFoundError
-from elasticsearch.exceptions import ElasticsearchWarning
+from elasticsearch.exceptions import ElasticsearchWarning, GeneralAvailabilityWarning
 
 from apiserver.config_repo import config
 from apiserver.redis_manager import redman
+from apiserver.utilities.dicts import nested_get
 
 log = config.logger(__file__)
 logging.getLogger('elasticsearch').setLevel(logging.WARNING)
@@ -86,6 +87,11 @@ def reap_completed_es_tasks(es: Elasticsearch):
     delete_by_query operations started with wait_for_completion=False (one per
     background events deletion, see services.tasks.async_events_delete). ES never
     removes them, so the index would grow without bound.
+
+    The async_urls_delete service polls the results of its own deletions for up to
+    services.async_urls_delete.es_task_max_wait_sec after they started, so the
+    retention, which is measured from the same origin since .tasks has no completion
+    time, must stay above that or a watched deletion can lose its result to the reap.
 
     Removed are the completed results whose action is delete_by_query on an events-
     index, that started over twice completed_tasks_retention_sec ago and ran for
@@ -208,6 +214,49 @@ def reap_completed_es_tasks(es: Elasticsearch):
     except Exception as ex:
         # never fail the operation we were called on behalf of
         log.warning(f"Failed removing the completed ES task documents: {ex}")
+
+
+def get_es_task(es: Elasticsearch, task_id: str) -> dict:
+    """
+    Ask ES about one by-query task that was started with wait_for_completion=False, with
+    the technical preview warning that the tasks api emits on every call suppressed.
+
+    The warning is accurate - the tasks api is in technical preview and its response
+    shape may change - but it is also the only way to poll a by-query operation, which
+    the events deletion does for as long as the operation runs: one warning per poll,
+    thousands over a single watch, saying nothing that can be acted on, since the
+    alternative to polling is not polling.
+
+    Only this class is suppressed and only for the duration of the call, so any other
+    warning the request raises is still seen. The filter state is process wide while it
+    is in place, which is why this is used from the single threaded job loop rather than
+    from request paths
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", GeneralAvailabilityWarning)
+        return es.tasks.get(task_id=task_id, wait_for_completion=False)
+
+
+def get_es_task_progress(res: dict) -> Optional[int]:
+    """
+    How far the ES task behind a by-query operation has got. Every counter that means the
+    task worked through a document, not the deleted one alone: a delete_by_query grinding
+    through version conflicts is making its way through the index even while its deleted
+    count barely moves, and that is exactly the slow case that must not be given up on.
+
+    None when ES did not report the counters at all. Deliberately not 0: taking a figure
+    that cannot be read for a deletion that is not moving would silently put the watch
+    back on the wall clock it was taken off, and fail a healthy deletion with a message
+    saying it stalled
+    """
+    status = nested_get(res, ("task", "status"), None)
+    if not status:
+        return None
+
+    return sum(
+        status.get(counter, 0) or 0
+        for counter in ("deleted", "version_conflicts", "noops")
+    )
 
 
 def by_query_client(es: Elasticsearch, opaque_id: str) -> Elasticsearch:

@@ -25,6 +25,12 @@ import boto3
 import requests
 from azure.storage.blob import ContainerClient, PartialBatchErrorException
 from boltons.iterutils import bucketize, chunked_iter
+from elasticsearch import (
+    ApiError,
+    AuthorizationException,
+    NotFoundError,
+    TransportError,
+)
 from furl import furl
 from google.cloud import storage as google_storage
 from mongoengine import Q, Document
@@ -47,12 +53,16 @@ from apiserver.database.model.task_events_to_delete import (
     TaskEventsDeleteStatus,
 )
 from apiserver.database.model.url_to_delete import UrlToDelete, StorageType, DeletionStatus
+from apiserver.es_factory import get_es_task, get_es_task_progress
+from apiserver.utilities.dicts import nested_get
 
 log = config.logger(f"JOB-{Path(__file__).name}")
 conf = config.get("services.async_urls_delete")
 max_retries = conf.get("max_retries", 3)
 retry_timeout = timedelta(seconds=conf.get("retry_timeout_sec", 60))
 processing_timeout = timedelta(seconds=conf.get("processing_timeout_sec", 3600))
+es_task_poll_interval = timedelta(seconds=conf.get("es_task_poll_interval_sec", 30))
+es_task_max_wait = timedelta(seconds=conf.get("es_task_max_wait_sec", 86400))
 max_failed_records = conf.get("max_failed_records", 100000) or 0
 max_failed_check_interval = timedelta(
     seconds=conf.get("max_failed_check_interval_sec", 600)
@@ -737,10 +747,412 @@ def reclaim_abandoned_event_deletions(now: datetime):
         )
 
 
-def process_task_events_to_delete():
+def start_events_deletion(record: TaskEventsToDelete) -> bool:
     """
-    Claim the next pending TaskEventsToDelete record and process it.
-    Returns True if any records were processed.
+    Collect the event urls, schedule them for deletion and only then hand the events
+    deletion to ES, without waiting for it. Returns whether ES is now running a deletion
+    for this record.
+
+    The queue is entered only when the original caller asked for the external artifacts
+    deletion, so the urls are always collected and always scheduled. The order is
+    deliberate: the urls live in the events, so they are made durable before the events
+    are gone. The other way round, a worker killed in between - or a failure in
+    schedule_for_delete - leaves a record that on its next pass collects from an index
+    whose events are already deleted, finds nothing, and the files are never removed.
+    schedule_for_delete is idempotent per url, so scheduling the same ones again costs
+    nothing.
+
+    The claim is renewed once the url collection returns, so that the deletion phase
+    does not inherit a lease that the two unbounded scrolls have already spent. It is
+    not renewed *during* them: a collection that outlives processing_timeout_sec by
+    itself can still be reclaimed by another worker, which costs a repeated collection
+    - schedule_for_delete is idempotent per url, so the cost is time, not correctness.
+
+    Only a reset queues the deletion of the events of an entity that stays, and the task
+    can run again before the record is processed. So for the entities that still exist
+    only the events written up to the record creation are collected and deleted, while
+    the ones that are gone lose all their events. Checked once here and used for both.
+    A retry comes back through here and checks again against the same record creation
+    time
+    """
+    existing, gone = split_by_existence(record.entity_ids, model=record.model)
+    cutoff = None
+    if existing:
+        cutoff = EventsCutoff(entity_ids=existing, time=record.created)
+        log.info(
+            f"Deleting the events written up to {record.created} of "
+            f"{len(existing)} existing entities and all the events of "
+            f"{len(gone)} deleted ones"
+        )
+
+    if not record.urls_scheduled:
+        event_urls = collect_event_urls(record.company, record.entity_ids, cutoff)
+
+        if event_urls:
+            schedule_for_delete(
+                task_id=record.entity_ids[0],
+                company=record.company,
+                user=record.user,
+                urls=event_urls,
+                can_delete_folders=False,
+            )
+        # unconditionally: it records that the collection was done, not that urls were
+        # found, so a record whose entities have no resolvable urls does not pay both
+        # scrolls again on every retry
+        record.update(urls_scheduled=True, processing_since=datetime.utcnow())
+        log.info(
+            f"Scheduled {len(event_urls)} url(s) for deletion for entity_ids: "
+            f"{record.entity_ids}"
+        )
+    else:
+        # the collection was done by an earlier pass, so the claim is renewed here
+        # instead - the branch above does it as part of recording the collection
+        record.update(processing_since=datetime.utcnow())
+
+    # stamped from here rather than from the start of the pass: the url collection above
+    # is two unbounded scrolls and can take minutes, and this is what the watch window
+    # is measured from
+    now = datetime.utcnow()
+    op_ids = []
+    try:
+        event_bll.delete_task_events_in_background(
+            record.company,
+            record.entity_ids,
+            model=record.model,
+            op_ids=op_ids,
+            cutoff=cutoff,
+        )
+    except Exception:
+        # the chunks that ES already accepted keep deleting whether this propagates or
+        # not, so their ids are made durable before it does: without them the retry
+        # issues those chunks a second time and the first tasks are orphaned. The
+        # chunks that were never issued are not covered by those ids, so the record is
+        # marked to start the whole deletion over once these are finished, rather than
+        # be released with their events still in ES
+        if op_ids:
+            record.update(
+                es_task_ids=op_ids,
+                es_task_started=now,
+                es_task_checked=now,
+                es_task_incomplete=True,
+                unset__es_task_progress=1,
+                unset__es_task_progressed=1,
+            )
+        raise
+
+    if not op_ids:
+        # nothing to delete, or the indices do not exist
+        record.delete()
+        log.info(f"No events to delete for entity_ids: {record.entity_ids}")
+        return False
+
+    # persisted immediately: from here on the record owns those ES tasks, and a worker
+    # picking it up again polls them instead of starting the deletion a second time.
+    # The claim is released in the same update, otherwise the selection, which asks for
+    # created, would never see the record again and only the reclaim would free it - an
+    # hour later and with a retry burned
+    record.update(
+        es_task_ids=op_ids,
+        es_task_started=now,
+        es_task_checked=now,
+        # the new ES tasks count from zero, so a mark left by a previous round would read
+        # as a stall until the deletion climbed past it
+        unset__es_task_progress=1,
+        unset__es_task_progressed=1,
+        unset__es_task_incomplete=1,
+        status=TaskEventsDeleteStatus.created,
+        unset__processing_since=1,
+    )
+    log.info(
+        f"Events deletion for entity_ids {record.entity_ids} handed to ES as "
+        f"{op_ids}, waiting for it to finish"
+    )
+    return True
+
+
+def retry_events_deletion(
+    record: TaskEventsToDelete, now: datetime, reason: str
+) -> bool:
+    """
+    Returns whether this was the last attempt, so that the record was marked as failed
+    instead of being handed back - the caller logs the outcome it wants to report.
+
+    Gives the record back to the queue with its ES task state cleared, so that the next
+    pass issues the deletion again rather than waiting on ES tasks that are never going
+    to finish the job for it.
+    Safe because a delete_by_query matches strictly fewer documents the second time round
+    for an entity that is gone, the one of an entity that still exists is limited by the
+    same record creation time again, and the urls are already scheduled - but not
+    endlessly: record.retry_count is the value read when the record was claimed, hence
+    the + 1, and without giving up here a record could end at the limit with the status
+    still created, which the selection skips.
+
+    The status and the retry count are one update, so that a crash between them cannot
+    leave exactly that record. last_failure_time is what keeps the record out of the
+    selection for retry_timeout_sec, so clearing es_task_checked here costs nothing
+    """
+    give_up = record.retry_count + 1 >= max_retries
+    record.update(
+        unset__es_task_ids=1,
+        unset__es_task_started=1,
+        unset__es_task_checked=1,
+        unset__es_task_progress=1,
+        unset__es_task_progressed=1,
+        unset__es_task_incomplete=1,
+        unset__processing_since=1,
+        inc__retry_count=1,
+        status=(
+            TaskEventsDeleteStatus.failed if give_up else TaskEventsDeleteStatus.created
+        ),
+        last_failure_time=now,
+        last_failure_reason=reason,
+    )
+    return give_up
+
+
+# asking ES about a task needs the monitor cluster privilege. Without it nothing changes
+# until the operator grants it, so the error is logged once per process
+_es_task_forbidden_logged = False
+
+
+def poll_events_deletion(record: TaskEventsToDelete, now: datetime):
+    """
+    Ask ES whether the deletion this record owns has finished. The record is released
+    only once it has: the worker blocks on mongo state rather than on a connection, so
+    the deletion can take as long as it takes without anything timing out and without
+    anyone losing track of it.
+    """
+    global _es_task_forbidden_logged
+
+    pending = []
+    pending_progress = 0
+    unreadable = []
+    missing = []
+    finished = []
+    for op_id in record.es_task_ids:
+        try:
+            res = get_es_task(event_bll.es, op_id)
+        except NotFoundError:
+            # either it finished and its result was already removed, or the node running
+            # it died. The two are indistinguishable, so this id is taken to be "nothing
+            # is running". Only this one id is given up on: the other ones may well still
+            # be deleting, and starting the whole deletion over would put a second
+            # delete_by_query on the very documents they are working through
+            missing.append(op_id)
+            continue
+        except AuthorizationException as ex:
+            # ES with security enabled and a user without the monitor cluster privilege.
+            # Nothing changes until the operator grants it, so holding the record would
+            # only keep asking the same question for es_task_max_wait_sec. The deletion
+            # was started in ES and keeps running, so the record is released at its first
+            # poll, without confirming that the deletion finished
+            if not _es_task_forbidden_logged:
+                _es_task_forbidden_logged = True
+                log.error(
+                    f"Not allowed to ask ES about the events deletions ({ex}): grant "
+                    f"the monitor cluster privilege to the server's ES user. Until "
+                    f"then every deletion is started, but its record is released at "
+                    f"the first poll without confirming that the deletion finished"
+                )
+            record.delete()
+            log.info(
+                f"Events deletion for entity_ids {record.entity_ids} released without "
+                f"confirming that it finished, ES tasks {record.es_task_ids}"
+            )
+            return
+        except (ApiError, TransportError) as ex:
+            # a failure to ask says nothing about the deletion, which keeps running in ES
+            # either way, so no retry is consumed for it. The watch is up to
+            # es_task_max_wait_sec long at one poll every es_task_poll_interval_sec -
+            # thousands of polls - so counting these would make max_retries transient
+            # blips near certain and would abandon a perfectly healthy deletion.
+            # Measured from the last progress seen, like the stall below, so that a long
+            # deletion is not given up on at the first blip after es_task_max_wait_sec
+            if now - (record.es_task_progressed or record.es_task_started) > (
+                es_task_max_wait
+            ):
+                # no retry is consumed for these, so without this the record would be
+                # watched for as long as ES stays unanswerable
+                log.error(
+                    f"The events deletion for company {record.company} entity_ids "
+                    f"{record.entity_ids} could not be asked about for "
+                    f"{es_task_max_wait} without progress, giving up on watching it. ES tasks "
+                    f"{record.es_task_ids} may still be running, their events are not "
+                    f"confirmed deleted. Last failure: {ex}"
+                )
+                record.update(
+                    status=TaskEventsDeleteStatus.failed,
+                    last_failure_time=now,
+                    last_failure_reason=f"ES could not be asked about {op_id}: {ex}",
+                    unset__processing_since=1,
+                )
+                return
+            log.warning(
+                f"Failed asking ES about task {op_id} for entity_ids "
+                f"{record.entity_ids}, will ask again: {ex}"
+            )
+            # what the pass did learn is kept: re-polling an id that already reported
+            # completed would ask ES about a result that the reap may have removed by
+            # then, and a deletion that finished would come back as unknown and be run
+            # a second time
+            record.update(
+                es_task_ids=[
+                    task_id for task_id in record.es_task_ids if task_id not in finished
+                ],
+                es_task_checked=now,
+                status=TaskEventsDeleteStatus.created,
+                unset__processing_since=1,
+            )
+            return
+        if not res.get("completed"):
+            pending.append(op_id)
+            progress = get_es_task_progress(res)
+            if progress is None:
+                unreadable.append(op_id)
+            else:
+                pending_progress += progress
+            continue
+
+        finished.append(op_id)
+        log.info(
+            f"{nested_get(res, ('response', 'deleted'), 0)} events deleted by ES task "
+            f"{op_id}"
+        )
+        error = res.get("error")
+        failures = nested_get(res, ("response", "failures"), None)
+        canceled = nested_get(res, ("response", "canceled"), None)
+        timed_out = nested_get(res, ("response", "timed_out"), None)
+        # what the fields say, not whether they are there: a clean deletion reports
+        # timed_out as False and failures as an empty list on every single run, so a
+        # presence check here would restart every deletion that ever succeeded and mark
+        # it as failed once the retries ran out - with the events actually gone
+        if error or failures or canceled or timed_out:
+            # a task that completed like this did not delete everything it matched, so
+            # counting it as finished would release the record - and with the entities
+            # already gone from mongo, their events would sit in ES with nothing left
+            # saying so. The deletion is issued again instead, and once the retries are
+            # spent the record is failed rather than deleted. Retrying is cheap: the urls
+            # are already scheduled so no scroll is repeated.
+            # Returned from inside the loop, which is what puts this ahead of the
+            # failures to ask ES above: those are reachable only for the ids polled after
+            # this one. An unanswerable id polled before it does return first, but then
+            # this id was never reached, so it is not in finished either, stays on the
+            # record and is found by the next poll - detection is one poll late and
+            # nothing is dropped. The pending ones are named, so that the log says which
+            # ES tasks of the record may still be running
+            gave_up = retry_events_deletion(
+                record, now, f"ES task {op_id} did not finish cleanly"
+            )
+            outcome = "giving up on it" if gave_up else "it will be started again"
+            still_running = (
+                f", ES tasks {pending} may still be running" if pending else ""
+            )
+            reported = (
+                f"error={error}, canceled={canceled}, timed_out={timed_out}, "
+                f"failures={(failures or [])[:2]}"
+            )
+            log.error(
+                f"The events deletion for company {record.company} entity_ids "
+                f"{record.entity_ids} completed without deleting everything it matched, "
+                f"{outcome}{still_running}. ES task {op_id} reported {reported}"
+            )
+            return
+
+    if not pending and (missing or record.es_task_incomplete):
+        # nothing is left to watch, but the tasks that finished did not cover all the
+        # events of the record: some of the ids are unknown to ES, or the start failed
+        # before every chunk was issued. The whole deletion is started over rather than
+        # the record released with those events possibly still in ES. A delete_by_query
+        # over the events that are already gone costs little
+        reason = (
+            f"ES tasks {missing} not found"
+            if missing
+            else "the deletion was only partly started"
+        )
+        gave_up = retry_events_deletion(record, now, reason)
+        outcome = "giving up on it" if gave_up else "it will be started again"
+        log.warning(
+            f"The events deletion for entity_ids {record.entity_ids} is not complete "
+            f"({reason}), {outcome}"
+        )
+        return
+
+    if missing:
+        # the other ids of this record are still running. Starting over now would put a
+        # second delete_by_query on the documents they are working through, so the
+        # record is marked to start over once they are finished
+        log.warning(
+            f"ES tasks {missing} for entity_ids {record.entity_ids} are unknown to ES, "
+            f"the deletion will be started again once {pending} are finished"
+        )
+
+    if pending:
+        # the watch is given up on a deletion that stands still, not on one that is
+        # merely long: at the configured rate a large record can legitimately be hours
+        # of deleting, and failing it on elapsed time alone would report a healthy
+        # deletion as failed while ES was still working through it
+        if unreadable:
+            # ES not reporting the counters is not the same as ES reporting no progress:
+            # there is no way to tell a working deletion from a stalled one, so the watch
+            # falls back to the elapsed time. Logged, because a record failing at exactly
+            # es_task_max_wait would otherwise look like a genuine stall and hide that
+            # this is running blind
+            log.warning(
+                f"ES reported no progress counters for tasks {unreadable} of entity_ids "
+                f"{record.entity_ids}, falling back to the elapsed time for this record"
+            )
+
+        # a partial sum is not compared against a whole one: if any of the ids could not
+        # be read, what was collected is below the previous total for reasons that say
+        # nothing about the deletion, so the comparison is not made at all
+        if len(pending) < len(record.es_task_ids) or (
+            not unreadable and pending_progress > (record.es_task_progress or 0)
+        ):
+            # the mark is reset rather than raised when an id drops out of the pending
+            # set: the sum covers the pending ids only, so it falls when one of them
+            # finishes, and comparing the smaller sum against the previous total would
+            # read as a stall for as long as it took to climb back
+            progressed = now
+        else:
+            progressed = record.es_task_progressed or record.es_task_started
+            if now - progressed > es_task_max_wait:
+                stalled = "reported no progress" if unreadable else "made no progress"
+                log.error(
+                    f"The events deletion for company {record.company} entity_ids "
+                    f"{record.entity_ids} {stalled} for {es_task_max_wait}, giving up "
+                    f"on watching it. ES tasks {pending} may still be running, their "
+                    f"events are not confirmed deleted"
+                )
+                record.update(
+                    status=TaskEventsDeleteStatus.failed,
+                    last_failure_time=now,
+                    last_failure_reason=f"ES tasks {pending} {stalled}",
+                    unset__processing_since=1,
+                )
+                return
+        # the ids that are done or gone are dropped, so that the next pass asks only
+        # about what is still running
+        record.update(
+            es_task_ids=pending,
+            es_task_checked=now,
+            es_task_progress=pending_progress,
+            es_task_progressed=progressed,
+            **({"es_task_incomplete": True} if missing else {}),
+            status=TaskEventsDeleteStatus.created,
+            unset__processing_since=1,
+        )
+        return
+
+    # released only now, with the deletion confirmed finished by ES
+    record.delete()
+    log.info(f"Events deletion finished for entity_ids: {record.entity_ids}")
+
+
+def process_task_events_to_delete() -> bool:
+    """
+    Claim the next due TaskEventsToDelete record and move it one step: either start its
+    events deletion in ES, or ask ES whether the deletion it already owns has finished.
+    Returns True if a record was taken.
     """
     now = datetime.utcnow()
     reclaim_abandoned_event_deletions(now)
@@ -756,6 +1168,13 @@ def process_task_events_to_delete():
             Q(last_failure_time__exists=False)
             | Q(last_failure_time__lt=now - retry_timeout)
         )
+        # a record already waiting on its ES tasks is asked again only once the poll
+        # interval has passed since its es_task_checked, so that watching a long
+        # deletion does not spin
+        & (
+            Q(es_task_checked__exists=False)
+            | Q(es_task_checked__lt=now - es_task_poll_interval)
+        )
     ).order_by("retry_count").modify(
         new=True,
         status=TaskEventsDeleteStatus.processing,
@@ -765,71 +1184,19 @@ def process_task_events_to_delete():
     if not record:
         return False
 
-    process_task_events_record(record)
-    return True
-
-
-def process_task_events_record(record: TaskEventsToDelete):
-    """
-    Collect the event URLs of the claimed record entities from ES, schedule them for
-    file deletion, then delete the events from ES. On a failure the record is given
-    back for a retry, or marked as failed once its retries are used up
-    """
-    log.info(
-        f"Processing event cleanup for company: {record.company}, "
-        f"entity_ids: {record.entity_ids}, model: {record.model}"
-    )
-
     try:
-        # Only a reset queues the deletion of the events of an entity that stays. The
-        # task can run again before the record is processed, so for the entities that
-        # still exist only the events written up to the record creation are deleted.
-        # The ones that are gone lose all their events
-        existing, gone = split_by_existence(record.entity_ids, model=record.model)
-        cutoff = None
-        if existing:
-            cutoff = EventsCutoff(entity_ids=existing, time=record.created)
+        if record.es_task_ids:
+            log.debug(
+                f"Asking ES about the events deletion of entity_ids "
+                f"{record.entity_ids}, ES tasks {record.es_task_ids}"
+            )
+            poll_events_deletion(record, now)
+        else:
             log.info(
-                f"Deleting the events written up to {record.created} of "
-                f"{len(existing)} existing entities and all the events of "
-                f"{len(gone)} deleted ones"
+                f"Processing event cleanup for company: {record.company}, "
+                f"entity_ids: {record.entity_ids}, model: {record.model}"
             )
-
-        # The queue is entered only when the original caller asked for the external
-        # artifacts deletion, so the urls are always collected here and always
-        # scheduled. The order matters: the urls live in the events, so they are made
-        # durable BEFORE the events are deleted. Scheduling them after the deletion
-        # means that a worker killed in between, or a failure in schedule_for_delete,
-        # leaves a retry that collects from an index whose events are already gone:
-        # an empty url set, and the files are never deleted. schedule_for_delete is
-        # idempotent per url, so scheduling them again on a retry is harmless
-        event_urls = collect_event_urls(record.company, record.entity_ids, cutoff)
-
-        if event_urls:
-            schedule_for_delete(
-                task_id=record.entity_ids[0],
-                company=record.company,
-                user=record.user,
-                urls=event_urls,
-                can_delete_folders=False,
-            )
-
-        event_bll.delete_task_events(
-            record.company,
-            record.entity_ids,
-            model=record.model,
-            wait_for_delete=False,
-            # nothing waits on the worker: for a reset task the caller returned
-            # when the deletion was scheduled, so the indices are not refreshed
-            entity_deleted=True,
-            cutoff=cutoff,
-        )
-
-        record.delete()
-        log.info(
-            f"Event cleanup completed for entity_ids: {record.entity_ids}, "
-            f"scheduled {len(event_urls)} URLs for external deletion"
-        )
+            start_events_deletion(record)
     except Exception as ex:
         # one update, not two: a crash between them would leave a record with
         # retry_count at the limit and the status still created, which the selection
@@ -860,6 +1227,8 @@ def process_task_events_record(record: TaskEventsToDelete):
                 f"Failed to process event cleanup for entity_ids "
                 f"{record.entity_ids}: {ex}"
             )
+
+    return True
 
 
 def run_delete_loop(fileserver_host: str):

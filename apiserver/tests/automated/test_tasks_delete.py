@@ -208,15 +208,15 @@ class TestTasksResetDelete(TestService):
         record = TaskEventsToDelete.objects(entity_ids=task).first()
         self.assertIsNotNone(record)
 
-        # Run one worker iteration directly
-        processed = process_task_events_to_delete()
-        self.assertTrue(processed)
-
-        # Record consumed
-        self.assertEqual(
-            TaskEventsToDelete.objects(entity_ids=task).count(),
-            0,
-        )
+        # Run worker iterations directly until the record is released. It is kept
+        # until ES reports the deletion finished, and asked about again once per
+        # services.async_urls_delete.es_task_poll_interval_sec. A running service may
+        # take the record or others in between, so an iteration may process nothing
+        deadline = monotonic() + 90
+        while TaskEventsToDelete.objects(entity_ids=task).count():
+            self.assertLess(monotonic(), deadline, "record not released in time")
+            if not process_task_events_to_delete():
+                sleep(1)
 
         # URLs scheduled for storage deletion
         scheduled = set(UrlToDelete.objects(task=task).scalar("url"))
