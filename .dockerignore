@@ -2,3 +2,7 @@
 **/.venv
 **/__pycache__
 **/.DS_Store
+
+# Documentation is not part of the image
+**/*.md
+apiserver/documentation
