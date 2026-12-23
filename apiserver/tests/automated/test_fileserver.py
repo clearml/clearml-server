@@ -17,10 +17,15 @@ All the files are uploaded under fs-tests/<random id>/ and deleted after each te
 The delete_many tests of paths that resolve to the upload folder are skipped unless
 CLEARML_TEST_DESTRUCTIVE=1 is set. Set it against a disposable server only.
 
+The test of a logged-out token that the fileserver has cached waits for its cache entry
+to expire, so it is skipped unless CLEARML_TEST_FILESERVER_TOKENS_CACHE_SEC is set to the
+fileserver.auth.tokens_cache_threshold_sec of the tested fileserver.
+
 Run: pytest apiserver/tests/automated/test_fileserver.py
 """
 
 import os
+import time
 import uuid
 from typing import Mapping, Optional, Sequence
 from unittest import SkipTest
@@ -36,6 +41,9 @@ fileserver_url = config.get("hosts.fileserver").rstrip("/")
 request_timeout_sec = 30
 # opt-in for the tests that address the upload folder itself
 destructive_tests = os.environ.get("CLEARML_TEST_DESTRUCTIVE") == "1"
+# fileserver.auth.tokens_cache_threshold_sec of the tested fileserver, when it is short
+# enough to wait for a cached token of a logged-out session to be refused
+tokens_cache_sec = int(os.environ.get("CLEARML_TEST_FILESERVER_TOKENS_CACHE_SEC") or 0)
 
 # 1 KB of known bytes, so that ranges can be checked against slices
 test_data = bytes(range(256)) * 4
@@ -401,6 +409,75 @@ class TestFileserver(FileserverTestBase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.headers["Content-Length"], str(len(test_data)))
         self.assertEqual(res.content, b"")
+
+
+class TestFileserverTokens(FileserverTestBase):
+    """
+    The fileserver caches the tokens it validated. A cached token must not stay
+    accepted after it expires, and after logout only until its cache entry expires
+    """
+
+    def _token_client(self, expiration_sec: int = None) -> APIClient:
+        token = self.api.auth.login(expiration_sec=expiration_sec).token
+        return APIClient(base_url=self.api.base_url, session_token=token)
+
+    def _wait_for_status(
+        self, path: str, client: APIClient, status: int, timeout_sec: float
+    ) -> int:
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            res_status = self._get(path, client=client).status_code
+            if res_status == status or time.monotonic() > deadline:
+                return res_status
+            time.sleep(1)
+
+    def test_expired_token(self):
+        path = f"{self.root}/data.bin"
+        self._upload_ok(path)
+        expiration_sec = 5
+        client = self._token_client(expiration_sec=expiration_sec)
+        expires_at = time.monotonic() + expiration_sec
+
+        # validated by the apiserver and cached by the fileserver
+        for _ in range(2):
+            res = self._get(path, client=client)
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.content, test_data)
+
+        time.sleep(max(0.0, expires_at - time.monotonic()) + 2)
+        for method in ("GET", "HEAD", "DELETE"):
+            res = self._request(method, path, client=client)
+            self.assertEqual(res.status_code, 401, method)
+        res = self._upload({f"{self.root}/new.bin": test_data}, client=client)
+        self.assertEqual(res.status_code, 401)
+        self._assert_stored(path)
+
+    def test_logged_out_token_not_cached(self):
+        path = f"{self.root}/data.bin"
+        self._upload_ok(path)
+        client = self._token_client()
+        client.auth.logout()
+        self.assertEqual(self._get(path, client=client).status_code, 401)
+
+    def test_logged_out_token_cached(self):
+        if not tokens_cache_sec:
+            self.skipTest(
+                "Set CLEARML_TEST_FILESERVER_TOKENS_CACHE_SEC to the "
+                "fileserver.auth.tokens_cache_threshold_sec of the tested fileserver"
+            )
+        path = f"{self.root}/data.bin"
+        self._upload_ok(path)
+        client = self._token_client()
+        self.assertEqual(self._get(path, client=client).status_code, 200)
+
+        client.auth.logout()
+        self.assertEqual(
+            self._wait_for_status(
+                path, client=client, status=401, timeout_sec=tokens_cache_sec + 5
+            ),
+            401,
+        )
+        self._assert_stored(path)
 
 
 class TestFileserverDelete(FileserverTestBase):

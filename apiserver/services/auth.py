@@ -97,8 +97,10 @@ def validate_token_endpoint(call: APICall, _, __):
             )
             return
 
+        revoked = is_token_revoked(token)
         call.result.data_model = ValidateResponse(
-            valid=not is_token_revoked(token),
+            valid=not revoked,
+            msg="token revoked" if revoked else None,
             user=token.identity.user,
             company=token.identity.company,
         )

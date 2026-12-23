@@ -1,8 +1,10 @@
 import json
 from hashlib import sha256
+from time import time
 from typing import Optional
 
 import attr
+import jwt
 from flask import abort, Response, Request
 from redis import StrictRedis
 from clearml_agent.backend_api import Session
@@ -53,9 +55,31 @@ class AuthHandler:
 
         self.redis: StrictRedis = redman.connection("fileserver")
 
+    @staticmethod
+    def _get_cache_timeout_sec(token: str) -> int:
+        """
+        The configured cache time, cut to the remaining lifetime of the token so that
+        the fileserver does not accept it after it expires. The expiration claim is read
+        without verifying the signature, so call it only once the apiserver has
+        validated the token
+        """
+        timeout_sec = int(config.get("fileserver.auth.tokens_cache_threshold_sec", 300))
+        try:
+            exp = jwt.decode(token, options={"verify_signature": False}).get("exp")
+        except Exception:
+            exp = None
+        if exp is None:
+            return timeout_sec
+
+        try:
+            return min(timeout_sec, int(float(exp) - time()))
+        except (TypeError, ValueError):
+            return 0
+
     def _validate_and_get_token_info(self, token: str) -> TokenInfo:
-        token_hash = sha256(token.encode()).hexdigest() if len(token) > 256 else token
-        key = f"token_{token_hash}"
+        # entries cached under the former "token_" prefix were kept for 12 hours
+        # regardless of the token's expiration, a new prefix stops using them
+        key = f"fs_token_{sha256(token.encode()).hexdigest()}"
         token_data = self.redis.get(key)
         if token_data:
             return TokenInfo(**json.loads(token_data))
@@ -73,19 +97,21 @@ class AuthHandler:
                 abort(res.status_code)
 
             data = res.json()["data"]
-            if not data["valid"]:
-                log.error(f"Error validating token: {data['msg']}")
-                abort(Response(data["msg"], 401))
+            if not data.get("valid"):
+                msg = data.get("msg") or "Invalid token"
+                log.error(f"Error validating token: {msg}")
+                abort(Response(msg, 401))
 
             info = TokenInfo(
                 company=data.get("company", "unknown"),
                 user=data.get("user"),
             )
 
-            timeout_sec = config.get(
-                "fileserver.auth.tokens_cache_threshold_sec", 12 * 60 * 60
-            )
-            self.redis.setex(key, time=timeout_sec, value=json.dumps(attr.asdict(info)))
+            timeout_sec = self._get_cache_timeout_sec(token)
+            if timeout_sec > 0:
+                self.redis.setex(
+                    key, time=timeout_sec, value=json.dumps(attr.asdict(info))
+                )
 
             return info
 
