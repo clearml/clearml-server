@@ -8,7 +8,8 @@ from apiserver.database.model.auth import Role, User
 from apiserver.service_repo import APICall
 from apiserver.service_repo.apicall import MissingIdentity
 from apiserver.service_repo.endpoint import Endpoint
-from .auth import get_auth_func, Identity, authorize_impersonation, Payload
+from .auth import get_auth_func, Identity, authorize_impersonation, Payload, Token
+from .auth.auth import is_guest_access_disabled
 from .errors import CallParsingError
 
 log = config.logger(__file__)
@@ -75,7 +76,14 @@ def validate_auth(endpoint: Endpoint, call: "APICall"):
         auth = call.authorization
         auth_type, _, auth_data = auth.partition(" ")
         authorize_func = get_auth_func(auth_type)
-        call.auth = authorize_func(auth_data, service, action, call)
+        payload = authorize_func(auth_data, service, action, call)
+        if is_guest_access_disabled(payload.identity):
+            if endpoint.authorize:
+                log.warning(f"Guest access is disabled, call rejected: user={payload.identity.user}")
+            if isinstance(payload, Token):
+                raise errors.unauthorized.InvalidToken("guest access disabled")
+            raise errors.unauthorized.InvalidCredentials("guest access disabled")
+        call.auth = payload
     except Exception:
         if endpoint.authorize:
             # if endpoint requires authorization, re-raise exception

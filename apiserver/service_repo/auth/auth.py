@@ -9,7 +9,7 @@ from mongoengine import Q
 from apiserver.apierrors import errors
 from apiserver.config_repo import config
 from apiserver.database.errors import translate_errors_context
-from apiserver.database.model.auth import User, Entities, Credentials
+from apiserver.database.model.auth import User, Entities, Credentials, Role
 from apiserver.database.model.company import Company
 from apiserver.database.utils import get_options
 from apiserver.redis_manager import redman
@@ -188,6 +188,14 @@ def is_token_revoked(token: Token) -> bool:
         return False
 
     return redis.zscore(_revoked_tokens_key, token.session_id) is not None
+
+
+def is_guest_access_disabled(identity: Identity) -> bool:
+    """
+    An identity with the guest role is valid only while guest access is enabled,
+    whether it comes from a token or from credentials
+    """
+    return identity.role == Role.guest and not FixedUser.guest_enabled()
 
 
 def revoke_auth_token(token: Token):
