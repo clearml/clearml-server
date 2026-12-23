@@ -6,10 +6,10 @@ import attr
 from mongoengine import Q
 
 from apiserver.apierrors import errors
-from apiserver.bll.event import EventBLL
 from apiserver.bll.task.task_cleanup import (
     TaskUrls,
     schedule_for_delete,
+    schedule_task_events_for_delete,
     delete_task_events_and_collect_urls,
 )
 from apiserver.config_repo import config
@@ -28,7 +28,6 @@ from .project_bll import (
 from .sub_projects import _ids_with_children
 
 log = config.logger(__file__)
-event_bll = EventBLL()
 
 
 @attr.s(auto_attribs=True)
@@ -183,29 +182,34 @@ def delete_project(
             )
         res = DeleteProjectResult(disassociated_tasks=disassociated[Task])
     else:
-        deleted_models, model_event_urls, model_urls = _delete_models(
-            company=company, user=user, projects=project_ids
+        deleted_models, model_urls = _delete_models(
+            company=company,
+            user=user,
+            projects=project_ids,
+            delete_external_artifacts=delete_external_artifacts,
         )
-        deleted_tasks, task_event_urls, artifact_urls = _delete_tasks(
-            company=company, user=user, projects=project_ids
+        deleted_tasks, task_urls = _delete_tasks(
+            company=company,
+            user=user,
+            projects=project_ids,
+            delete_external_artifacts=delete_external_artifacts,
         )
-        event_urls = task_event_urls | model_event_urls
         if delete_external_artifacts:
             scheduled = schedule_for_delete(
                 task_id=project_id,
                 company=company,
                 user=user,
-                urls=event_urls | model_urls | artifact_urls,
+                urls=model_urls | task_urls,
                 can_delete_folders=True,
             )
-            for urls in (event_urls, model_urls, artifact_urls):
+            for urls in (model_urls, task_urls):
                 urls.difference_update(scheduled)
         res = DeleteProjectResult(
             deleted_tasks=deleted_tasks,
             deleted_models=deleted_models,
             urls=TaskUrls(
                 model_urls=list(model_urls),
-                artifact_urls=list(artifact_urls),
+                artifact_urls=list(task_urls),
             ),
         )
 
@@ -216,8 +220,11 @@ def delete_project(
 
 
 def _delete_tasks(
-    company: str, user: str, projects: Sequence[str]
-) -> Tuple[int, Set, Set]:
+    company: str,
+    user: str,
+    projects: Sequence[str],
+    delete_external_artifacts: bool = True,
+) -> Tuple[int, Set]:
     """
     Delete only the task themselves and their non published version.
     Child models under the same project are deleted separately.
@@ -226,7 +233,7 @@ def _delete_tasks(
     """
     tasks = Task.objects(project__in=projects).only("id", "execution__artifacts")
     if not tasks:
-        return 0, set(), set()
+        return 0, set()
 
     task_ids = list({t.id for t in tasks})
     now = datetime.utcnow()
@@ -241,10 +248,10 @@ def _delete_tasks(
         last_changed_by=user,
     )
 
-    artifact_urls = set()
+    urls = set()
     for task in tasks:
         if task.execution and task.execution.artifacts:
-            artifact_urls.update(
+            urls.update(
                 {
                     a.uri
                     for a in task.execution.artifacts.values()
@@ -252,24 +259,49 @@ def _delete_tasks(
                 }
             )
 
-    event_urls = delete_task_events_and_collect_urls(
-        company=company, task_ids=task_ids, wait_for_delete=False
+    async_events_collection = config.get(
+        "services.async_urls_delete.events_async", True
     )
+    # Events are ALWAYS deleted from ES. The async path is taken only
+    # when external-artifact deletion was requested (worker collects +
+    # schedules URLs unconditionally). Otherwise we go sync and skip
+    # the heavy URL-collection ES scroll unless we actually need URLs —
+    # project.delete has no return_file_urls flag, so we only collect
+    # when delete_external_artifacts is True.
+    if delete_external_artifacts and async_events_collection:
+        schedule_task_events_for_delete(
+            company=company,
+            user=user,
+            entity_ids=task_ids,
+        )
+    else:
+        event_urls = delete_task_events_and_collect_urls(
+            company=company,
+            task_ids=task_ids,
+            wait_for_delete=False,
+            collect_urls=delete_external_artifacts,
+        )
+        if delete_external_artifacts:
+            urls.update(event_urls)
+
     deleted = tasks.delete()
 
-    return deleted, event_urls, artifact_urls
+    return deleted, urls
 
 
 def _delete_models(
-    company: str, user: str, projects: Sequence[str]
-) -> Tuple[int, Set[str], Set[str]]:
+    company: str,
+    user: str,
+    projects: Sequence[str],
+    delete_external_artifacts: bool = True,
+) -> Tuple[int, Set[str]]:
     """
     Delete project models and update the tasks from other projects
     that reference them to reference None.
     """
     models = Model.objects(project__in=projects).only("task", "id", "uri")
     if not models:
-        return 0, set(), set()
+        return 0, set()
 
     model_ids = list({m.id for m in models})
     deleted = "__DELETED__"
@@ -316,10 +348,31 @@ def _delete_models(
             set__last_changed_by=user,
         )
 
-    model_urls = {m.uri for m in models if m.uri}
-    event_urls = delete_task_events_and_collect_urls(
-        company=company, task_ids=model_ids, model=True, wait_for_delete=False
+    urls = {m.uri for m in models if m.uri}
+    async_events_collection = config.get(
+        "services.async_urls_delete.events_async", True
     )
+    # See _delete_tasks above for the rationale: events always deleted,
+    # async only when external-artifact deletion was requested, URL
+    # collection skipped on sync paths that don't need them.
+    if delete_external_artifacts and async_events_collection:
+        schedule_task_events_for_delete(
+            company=company,
+            user=user,
+            entity_ids=model_ids,
+            model=True,
+        )
+    else:
+        event_urls = delete_task_events_and_collect_urls(
+            company=company,
+            task_ids=model_ids,
+            model=True,
+            wait_for_delete=False,
+            collect_urls=delete_external_artifacts,
+        )
+        if delete_external_artifacts:
+            urls.update(event_urls)
+
     deleted = models.delete()
 
-    return deleted, event_urls, model_urls
+    return deleted, urls

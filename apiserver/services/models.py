@@ -35,6 +35,7 @@ from apiserver.bll.task import TaskBLL
 from apiserver.bll.task.task_cleanup import (
     schedule_for_delete,
     delete_task_events_and_collect_urls,
+    schedule_task_events_for_delete,
 )
 from apiserver.bll.task.task_operations import publish_task
 from apiserver.bll.task.utils import get_task_with_write_access, deleted_prefix
@@ -574,7 +575,7 @@ def _delete_model_events(
     user_id: str,
     models: Sequence[Model],
     delete_external_artifacts: bool,
-    sync_delete: bool,
+    sync_delete: bool = False,
 ):
     if not models:
         return
@@ -582,6 +583,10 @@ def _delete_model_events(
     delete_external_artifacts = delete_external_artifacts and config.get(
         "services.async_urls_delete.enabled", True
     )
+    async_events_collection = config.get(
+        "services.async_urls_delete.events_async", True
+    )
+
     if delete_external_artifacts:
         model_urls = {m.uri for m in models if m.uri}
         if model_urls:
@@ -593,13 +598,28 @@ def _delete_model_events(
                 can_delete_folders=False,
             )
 
+    # Events are ALWAYS deleted from ES. Async path is reserved for
+    # the "we'll delete external artifacts" case — the worker
+    # unconditionally collects + schedules. Otherwise sync, with URL
+    # collection (the heavy ES scroll) gated on whether we actually
+    # need URLs. models.delete has no return_file_urls, so URLs are
+    # only needed when delete_external_artifacts is True.
+    if delete_external_artifacts and async_events_collection:
+        schedule_task_events_for_delete(
+            company=company_id,
+            user=user_id,
+            entity_ids=model_ids,
+            model=True,
+        )
+    else:
         event_urls = delete_task_events_and_collect_urls(
             company=company_id,
             task_ids=model_ids,
             model=True,
             wait_for_delete=sync_delete,
+            collect_urls=delete_external_artifacts,
         )
-        if event_urls:
+        if delete_external_artifacts and event_urls:
             schedule_for_delete(
                 task_id=model_ids[0],
                 company=company_id,
@@ -607,10 +627,6 @@ def _delete_model_events(
                 urls=event_urls,
                 can_delete_folders=False,
             )
-
-    event_bll.delete_task_events(
-        company_id, model_ids, model=True, wait_for_delete=sync_delete
-    )
 
 
 @endpoint("models.delete", request_data_model=DeleteModelRequest)

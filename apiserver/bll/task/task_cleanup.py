@@ -16,6 +16,7 @@ from apiserver.bll.task.utils import deleted_prefix
 from apiserver.config_repo import config
 from apiserver.database.model.model import Model
 from apiserver.database.model.task.task import Task, TaskStatus, ArtifactModes
+from apiserver.database.model.task_events_to_delete import TaskEventsToDelete
 from apiserver.database.model.url_to_delete import (
     StorageType,
     UrlToDelete,
@@ -221,12 +222,54 @@ def schedule_for_delete(
     return processed_urls
 
 
+def schedule_task_events_for_delete(
+    company: str,
+    user: str,
+    entity_ids: Sequence[str],
+    model: bool = False,
+):
+    """Schedule event collection and deletion to be performed async by
+    the async_urls_delete service.
+
+    Only called when external-artifact deletion was requested for these
+    entities — the worker unconditionally collects event URLs (the
+    expensive ES scroll) and schedules them for downstream file
+    deletion. Callers that don't want external artifacts deleted should
+    use the sync path with `collect_urls=False` instead.
+    """
+    if not entity_ids:
+        return
+    TaskEventsToDelete(
+        id=db_id(),
+        company=company,
+        user=user,
+        entity_ids=list(entity_ids),
+        model=model,
+        created=datetime.utcnow(),
+    ).save()
+
+
 def delete_task_events_and_collect_urls(
-    company: str, task_ids: Sequence[str], wait_for_delete: bool, model=False
+    company: str,
+    task_ids: Sequence[str],
+    wait_for_delete: bool,
+    collect_urls: bool,
+    model=False,
 ) -> Set[str]:
-    event_urls = collect_debug_image_urls(company, task_ids) | collect_plot_image_urls(
-        company, task_ids
-    )
+    """Always deletes events from ES (cheap bulk delete-by-query).
+    Only scrolls debug-image + plot events to collect their URLs when
+    `collect_urls=True` — the scroll is the heavy step, skip it
+    whenever no caller needs the result (i.e. neither external-artifact
+    deletion nor return_file_urls is requested).
+
+    Returns the collected URL set, or an empty set when collect_urls
+    is False.
+    """
+    event_urls: Set[str] = set()
+    if collect_urls:
+        event_urls = collect_debug_image_urls(
+            company, task_ids
+        ) | collect_plot_image_urls(company, task_ids)
 
     event_bll.delete_task_events(
         company, task_ids, model=model, wait_for_delete=wait_for_delete

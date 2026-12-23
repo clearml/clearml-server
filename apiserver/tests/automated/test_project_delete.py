@@ -79,3 +79,55 @@ class TestProjectsDelete(TestService):
         res = self.api.projects.validate_delete(project=project)
         self.assertEqual(res.pipelines, 0)
         self.api.projects.delete(project=project)
+
+    # ----- async event-collection test -----
+
+    def test_delete_with_contents_schedules_async_event_records(self):
+        """
+        projects.delete with delete_contents=True must schedule one
+        TaskEventsToDelete record per cleanup batch (tasks + models),
+        rather than collecting event URLs synchronously inline.
+        """
+        from mongoengine.connection import get_connection, ConnectionFailure
+        from apiserver.database import DatabaseFactory, Database
+        try:
+            get_connection(Database.backend)
+        except (ConnectionFailure, KeyError):
+            DatabaseFactory.initialize()
+
+        from apiserver.database.model.task_events_to_delete import TaskEventsToDelete
+
+        project = self.new_project()
+        task = self.new_task(project=project)
+        model = self.new_model(project=project)
+
+        # Snapshot
+        before_for_task = TaskEventsToDelete.objects(entity_ids=task).count()
+        before_for_model = TaskEventsToDelete.objects(entity_ids=model).count()
+
+        # Delete project with contents
+        res = self.api.projects.delete(
+            project=project, force=True, delete_contents=True
+        )
+        self.assertEqual(res.deleted, 1)
+        # event_urls is no longer populated in the response
+        self.assertFalse(set(getattr(res.urls, "event_urls", []) or []))
+
+        # Two TaskEventsToDelete records: one for the task, one for the model
+        task_records = list(TaskEventsToDelete.objects(entity_ids=task))
+        model_records = list(TaskEventsToDelete.objects(entity_ids=model))
+        self.assertEqual(len(task_records), before_for_task + 1)
+        self.assertEqual(len(model_records), before_for_model + 1)
+
+        task_record = task_records[-1]
+        model_record = model_records[-1]
+        self.assertFalse(task_record.model)
+        self.assertTrue(model_record.model)
+        self.assertEqual(task_record.status, "created")
+        self.assertEqual(model_record.status, "created")
+
+        # Cleanup
+        for r in task_records + model_records:
+            r.delete()
+
+    # ----- end async event-collection test -----
