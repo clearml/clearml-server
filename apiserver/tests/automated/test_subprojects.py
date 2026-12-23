@@ -392,6 +392,43 @@ class TestSubProjects(TestService):
         self.assertEqual([p.id for p in res], [project2])
         self.api.projects.delete(project=project1, force=True)
 
+    def test_search_tasks_under_hidden_projects(self):
+        task_name = "test_hidden_project"
+
+        def get_project_and_task(project_name: str, hidden: bool = False) -> Tuple[str, str]:
+            project_params = None
+            if hidden:
+                project_params = {"system_tags": [EntityVisibility.hidden.value]}
+
+            project_id, (task_id, _) = self._temp_project_with_tasks(
+                name=project_name, task_params={"name": task_name}, project_params=project_params
+            )
+            return project_id, task_id
+
+        name_prefix = "hidden_test"
+        visible_project, task_from_visible = get_project_and_task(f"{name_prefix}_visible")
+        hidden_project, task_from_hidden = get_project_and_task(f"{name_prefix}_hidden", hidden=True)
+        hidden_child_project, task_from_hidden_child_project = get_project_and_task(f"{name_prefix}_hidden/child")
+
+        # get tasks by id should bring all
+        task_ids = [task_from_visible, task_from_hidden, task_from_hidden_child_project]
+        tasks = self.api.tasks.get_all_ex(id=task_ids).tasks
+        self.assertEqual(set(task_ids), {t.id for t in tasks})
+
+        # if asked for hidden tasks or projects should bring all
+        tasks = self.api.tasks.get_all_ex(name=task_name, search_hidden=True).tasks
+        self.assertEqual(set(task_ids), {t.id for t in tasks})
+        tasks = self.api.tasks.get_all_ex(name=task_name, include_hidden_projects=True).tasks
+        self.assertEqual(set(task_ids), {t.id for t in tasks})
+
+        # otherwise only from not hidden projects should return
+        tasks = self.api.tasks.get_all_ex(name=task_name).tasks
+        self.assertEqual({task_from_visible}, {t.id for t in tasks})
+
+        # asking by project ids should return task from that projects
+        tasks = self.api.tasks.get_all_ex(name=task_name, project=[hidden_child_project]).tasks
+        self.assertEqual({task_from_hidden_child_project}, {t.id for t in tasks})
+
     def test_include_subprojects(self):
         project1, _ = self._temp_project_with_tasks(name="project1x")
         project2, _ = self._temp_project_with_tasks(name="project1x/project22")
@@ -493,9 +530,9 @@ class TestSubProjects(TestService):
         for task_id in tasks:
             self.api.tasks.stopped(task=task_id)
 
-    def _temp_project_with_tasks(self, name) -> Tuple[str, Tuple[str, str]]:
-        pr_id = self._temp_project(name=name)
-        task_active = self._temp_task(project=pr_id)
+    def _temp_project_with_tasks(self, name, project_params: dict = None, task_params: dict = None) -> Tuple[str, Tuple[str, str]]:
+        pr_id = self._temp_project(name=name, **(project_params or {}))
+        task_active = self._temp_task(project=pr_id, **(task_params or {}))
         task_archived = self._temp_task(
             project=pr_id, system_tags=[EntityVisibility.archived.value], tags=["test"]
         )

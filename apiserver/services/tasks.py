@@ -76,6 +76,7 @@ from apiserver.bll.event import EventBLL
 from apiserver.bll.model import ModelBLL
 from apiserver.bll.organization import OrgBLL, Tags
 from apiserver.bll.project import ProjectBLL
+from apiserver.bll.project.sub_projects import _ids_with_children
 from apiserver.bll.queue import QueueBLL
 from apiserver.bll.task import (
     TaskBLL,
@@ -238,6 +239,32 @@ def _hidden_query(data: dict) -> Q:
     return Q(system_tags__ne=EntityVisibility.hidden.value)
 
 
+def _exclude_hidden_projects_query(company: str, data: dict) -> Q:
+    """
+    The filter to be used only with tasks.get_all_ex (WebUI) in order not to break the existing clients
+    Adds filter to not search for the tasks under the hidden projects if the following conditions are met:
+    1. The client did not ask to search for the hidden tasks and did not pass specific task ids
+    2. The client did not ask to include tasks from the hidden projects and did not pass specific project ids
+    Returns the query that excludes all hidden projects and all their child projects
+    """
+
+    if data.get("search_hidden") or data.get("id"):
+        return Q()
+
+    if data.get("include_hidden_projects") or data.get("project"):
+        return Q()
+
+    hidden_projects = list(
+        Project.objects(
+            company=company, system_tags=EntityVisibility.hidden.value
+        ).scalar("id")
+    )
+    if not hidden_projects:
+        return Q()
+
+    return Q(project__nin=_ids_with_children(hidden_projects))
+
+
 @endpoint("tasks.get_all_ex")
 def get_all_ex(call: APICall, company_id, request: GetAllReq):
     conform_tag_fields(call, call.data)
@@ -247,7 +274,8 @@ def get_all_ex(call: APICall, company_id, request: GetAllReq):
     tasks = Task.get_many_with_join(
         company=company_id,
         query_dict=call_data,
-        query=_hidden_query(call_data),
+        query=_hidden_query(call_data)
+        & _exclude_hidden_projects_query(company_id, call_data),
         allow_public=request.allow_public,
         ret_params=ret_params,
     )
@@ -367,7 +395,11 @@ def stopped(call: APICall, company_id, req_model: UpdateRequest):
     response_data_model=StartedResponse,
 )
 def started(call: APICall, company_id, request: UpdateRequest):
-    task = Task.objects(id=request.task, company=company_id).only("id", "status", "started").first()
+    task = (
+        Task.objects(id=request.task, company=company_id)
+        .only("id", "status", "started")
+        .first()
+    )
     if not task:
         raise errors.bad_request.InvalidId(task=task)
 
@@ -1353,9 +1385,9 @@ def publish_many(call: APICall, company_id, request: PublishManyRequest):
             company_id=company_id,
             identity=call.identity,
             force=request.force,
-            publish_model_func=ModelBLL.publish_model
-            if request.publish_model
-            else None,
+            publish_model_func=(
+                ModelBLL.publish_model if request.publish_model else None
+            ),
             status_reason=request.status_reason,
             status_message=request.status_message,
         ),
@@ -1535,7 +1567,9 @@ def add_or_update_model(call: APICall, company_id: str, request: AddUpdateModelR
     )
 
     models_field = f"models__{request.type}"
-    model = ModelItem(name=request.name, model=request.model, updated=datetime.now(timezone.utc))
+    model = ModelItem(
+        name=request.name, model=request.model, updated=datetime.now(timezone.utc)
+    )
     query = {"id": request.task, f"{models_field}__name": request.name}
     updated = Task.objects(**query).update_one(**{f"set__{models_field}__S": model})
 
