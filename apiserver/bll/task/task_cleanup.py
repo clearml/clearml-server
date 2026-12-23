@@ -1,7 +1,7 @@
 from datetime import datetime
 from itertools import chain
 from operator import attrgetter
-from typing import Sequence, Set, Tuple, Union
+from typing import Sequence, Set, Tuple, Union, Optional
 
 import attr
 from boltons.iterutils import partition, bucketize, first, chunked_iter
@@ -12,6 +12,7 @@ from pymongo.errors import DuplicateKeyError
 from apiserver.apierrors import errors
 from apiserver.bll.event import EventBLL
 from apiserver.bll.event.event_bll import PlotFields
+from apiserver.bll.event.event_common import EventsCutoff
 from apiserver.bll.task.utils import deleted_prefix
 from apiserver.config_repo import config
 from apiserver.database.model.model import Model
@@ -98,7 +99,9 @@ class CleanupResult:
 
 
 def collect_plot_image_urls(
-    company: str, task_or_model: Union[str, Sequence[str]]
+    company: str,
+    task_or_model: Union[str, Sequence[str]],
+    cutoff: Optional[EventsCutoff] = None,
 ) -> Set[str]:
     urls = set()
     task_ids = task_or_model if isinstance(task_or_model, list) else [task_or_model]
@@ -106,7 +109,10 @@ def collect_plot_image_urls(
         next_scroll_id = None
         while True:
             events, next_scroll_id = event_bll.get_plot_image_urls(
-                company_id=company, task_ids=tasks, scroll_id=next_scroll_id
+                company_id=company,
+                task_ids=tasks,
+                scroll_id=next_scroll_id,
+                cutoff=cutoff,
             )
             if not events:
                 break
@@ -119,7 +125,9 @@ def collect_plot_image_urls(
 
 
 def collect_debug_image_urls(
-    company: str, task_or_model: Union[str, Sequence[str]]
+    company: str,
+    task_or_model: Union[str, Sequence[str]],
+    cutoff: Optional[EventsCutoff] = None,
 ) -> Set[str]:
     """
     Return the set of unique image urls
@@ -134,12 +142,48 @@ def collect_debug_image_urls(
                 company_id=company,
                 task_ids=tasks,
                 after_key=after_key,
+                cutoff=cutoff,
             )
             urls.update(res)
             if not after_key:
                 break
 
     return urls
+
+
+def collect_event_urls(
+    company: str, task_ids: Sequence[str], cutoff: Optional[EventsCutoff] = None
+) -> Set[str]:
+    """
+    Return the debug image and plot urls of the events of task_ids that the cutoff
+    does not exclude. The urls that the events written after the cutoff still use are
+    left out: a task re-run after the cutoff can write its files to the same urls
+    """
+    urls = collect_debug_image_urls(
+        company, task_ids, cutoff
+    ) | collect_plot_image_urls(company, task_ids, cutoff)
+    limited = [t for t in task_ids if cutoff and t in cutoff.entity_ids]
+    if urls and limited:
+        newer = attr.evolve(cutoff, after=True)
+        urls -= collect_debug_image_urls(
+            company, limited, newer
+        ) | collect_plot_image_urls(company, limited, newer)
+
+    return urls
+
+
+def split_by_existence(
+    entity_ids: Sequence[str], model: bool = False
+) -> Tuple[Set[str], Set[str]]:
+    """
+    Split the task or model ids into the ones that exist and the ones that do not
+    """
+    cls = Model if model else Task
+    existing = set()
+    for ids in chunked_iter(entity_ids, 1000):
+        existing.update(cls.objects(id__in=ids).scalar("id"))
+
+    return existing, set(entity_ids) - existing
 
 
 supported_storage_types = {
@@ -273,9 +317,7 @@ def delete_task_events_and_collect_urls(
     """
     event_urls: Set[str] = set()
     if collect_urls:
-        event_urls = collect_debug_image_urls(
-            company, task_ids
-        ) | collect_plot_image_urls(company, task_ids)
+        event_urls = collect_event_urls(company, task_ids)
 
     event_bll.delete_task_events(
         company,

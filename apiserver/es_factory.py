@@ -355,12 +355,19 @@ class ESFactory:
         epoch = datetime.utcfromtimestamp(0)
         return int((now - epoch).total_seconds() * 1000.0)
 
+    @staticmethod
+    def es_timestamp(dt: datetime) -> str:
+        """
+        The ES date string of a naive utc datetime, in the format that @timestamp of
+        the events is written in
+        """
+        return (
+            dt.strftime("%Y-%m-%dT%H:%M:%S") + ".%03d" % (dt.microsecond / 1000) + "Z"
+        )
+
     @classmethod
     def get_es_timestamp_str(cls):
-        now = datetime.utcnow()
-        return (
-            now.strftime("%Y-%m-%dT%H:%M:%S") + ".%03d" % (now.microsecond / 1000) + "Z"
-        )
+        return cls.es_timestamp(datetime.utcnow())
 
 
 es_factory = ESFactory()

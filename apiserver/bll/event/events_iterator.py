@@ -13,6 +13,8 @@ from apiserver.bll.event.event_common import (
     MetricVariants,
     get_metric_variants_condition,
     count_company_events,
+    EventsCutoff,
+    get_task_events_query,
 )
 from apiserver.bll.event.scalar_key import ScalarKeyEnum, ScalarKey
 from apiserver.config_repo import config
@@ -66,11 +68,12 @@ class EventsIterator:
         company_id: str,
         task_ids: Sequence[str],
         metric_variants: MetricVariants = None,
+        cutoff: EventsCutoff = None,
     ) -> int:
         if check_empty_data(self.es, company_id, event_type):
             return 0
 
-        query, _ = self._get_initial_query_and_must(task_ids, metric_variants)
+        query, _ = self._get_initial_query_and_must(task_ids, metric_variants, cutoff)
         es_req = {
             "query": query,
         }
@@ -158,14 +161,16 @@ class EventsIterator:
 
     @staticmethod
     def _get_initial_query_and_must(
-        task_ids: Sequence[str], metric_variants: MetricVariants = None
+        task_ids: Sequence[str],
+        metric_variants: MetricVariants = None,
+        cutoff: EventsCutoff = None,
     ) -> Tuple[dict, list]:
         if not metric_variants:
-            query = {"terms": {"task": task_ids}}
+            query = get_task_events_query(task_ids, cutoff)
             must = [query]
         else:
             must = [
-                {"terms": {"task": task_ids}},
+                get_task_events_query(task_ids, cutoff),
                 get_metric_variants_condition(metric_variants),
             ]
             query = {"bool": {"must": must}}

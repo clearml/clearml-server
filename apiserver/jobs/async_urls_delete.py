@@ -32,11 +32,12 @@ from mypy_boto3_s3.service_resource import Bucket as AWSBucket
 
 from apiserver.bll.auth import AuthBLL
 from apiserver.bll.event import EventBLL
+from apiserver.bll.event.event_common import EventsCutoff
 from apiserver.bll.storage import StorageBLL
 from apiserver.bll.task.task_cleanup import (
-    collect_debug_image_urls,
-    collect_plot_image_urls,
+    collect_event_urls,
     schedule_for_delete,
+    split_by_existence,
 )
 from apiserver.config.info import get_default_company
 from apiserver.config_repo import config
@@ -707,8 +708,7 @@ class GoogleCloudStorage(Storage):
 
 def process_task_events_to_delete():
     """
-    Process pending TaskEventsToDelete records: collect event URLs from ES,
-    schedule them for file deletion, then delete the events from ES.
+    Process the next pending TaskEventsToDelete record.
     Returns True if any records were processed.
     """
     now = datetime.utcnow()
@@ -724,12 +724,36 @@ def process_task_events_to_delete():
     if not record:
         return False
 
+    process_task_events_record(record)
+    return True
+
+
+def process_task_events_record(record: TaskEventsToDelete):
+    """
+    Collect the event URLs of the record entities from ES, schedule them for file
+    deletion, then delete the events from ES. On a failure the record is left for a
+    retry, or marked as failed once its retries are used up
+    """
     log.info(
         f"Processing event cleanup for company: {record.company}, "
         f"entity_ids: {record.entity_ids}, model: {record.model}"
     )
 
     try:
+        # Only a reset queues the deletion of the events of an entity that stays. The
+        # task can run again before the record is processed, so for the entities that
+        # still exist only the events written up to the record creation are deleted.
+        # The ones that are gone lose all their events
+        existing, gone = split_by_existence(record.entity_ids, model=record.model)
+        cutoff = None
+        if existing:
+            cutoff = EventsCutoff(entity_ids=existing, time=record.created)
+            log.info(
+                f"Deleting the events written up to {record.created} of "
+                f"{len(existing)} existing entities and all the events of "
+                f"{len(gone)} deleted ones"
+            )
+
         # The queue is entered only when the original caller asked for the external
         # artifacts deletion, so the urls are always collected here and always
         # scheduled. The order matters: the urls live in the events, so they are made
@@ -738,9 +762,7 @@ def process_task_events_to_delete():
         # leaves a retry that collects from an index whose events are already gone:
         # an empty url set, and the files are never deleted. schedule_for_delete is
         # idempotent per url, so scheduling them again on a retry is harmless
-        event_urls = collect_debug_image_urls(
-            record.company, record.entity_ids
-        ) | collect_plot_image_urls(record.company, record.entity_ids)
+        event_urls = collect_event_urls(record.company, record.entity_ids, cutoff)
 
         if event_urls:
             schedule_for_delete(
@@ -759,6 +781,7 @@ def process_task_events_to_delete():
             # nothing waits on the worker: for a reset task the caller returned
             # when the deletion was scheduled, so the indices are not refreshed
             entity_deleted=True,
+            cutoff=cutoff,
         )
 
         record.delete()
@@ -789,8 +812,6 @@ def process_task_events_to_delete():
                 f"Failed to process event cleanup for entity_ids "
                 f"{record.entity_ids}: {ex}"
             )
-
-    return True
 
 
 def run_delete_loop(fileserver_host: str):

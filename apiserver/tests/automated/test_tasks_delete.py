@@ -1,3 +1,4 @@
+from time import sleep, monotonic
 from typing import Set, Tuple
 
 from apiserver.apierrors import errors
@@ -345,6 +346,93 @@ class TestTasksResetDelete(TestService):
         self.assertFalse(hasattr(record, "delete_external_artifacts"))
         record.delete()
 
+    def test_reset_keeps_the_events_of_the_next_run(self):
+        """
+        A reset that deletes the external artifacts hands the deletion of the task
+        events to the async_urls_delete service. The task can run again before the
+        service gets to it: the service deletes only the events of the run before the
+        reset and leaves the ones of the next run alone
+        """
+        task = self.new_task()
+        url_prefix = f"s3://test-bucket/{task}/"
+        self.send_debug_image_events(task, url_prefix=url_prefix)
+        self.send_batch(
+            [
+                self.create_event(task, "training_stats_scalar", i, value=i)
+                for i in range(3)
+            ]
+        )
+        old_run = {
+            ("training_debug_image", i, f"{url_prefix}url_{i}.txt") for i in range(5)
+        } | {("training_stats_scalar", i, "") for i in range(3)}
+        self._wait_for_event_keys(
+            task,
+            lambda keys: keys == old_run,
+            timeout_sec=10,
+            message="The events of the first run are not searchable",
+        )
+
+        # the next run overwrites the debug image of iteration 0 with a new url, so
+        # that its key shows the event of the next run, and reports a scalar with the
+        # oldest client timestamp: the events are kept by the time the server wrote
+        # them
+        next_run = {
+            ("training_debug_image", 0, f"{url_prefix}next_run_0.txt"),
+            ("training_debug_image", 5, f"{url_prefix}next_run_5.txt"),
+            ("training_stats_scalar", 10, ""),
+        }
+        deleted = old_run - next_run
+
+        self.api.tasks.reset(task=task)
+        if not (self._event_keys(task) & deleted):
+            self.skipTest(
+                "The events of the run before the reset were deleted before the next "
+                "run could be sent (inline deletion, or events_async disabled)"
+            )
+
+        self.send_batch(
+            [
+                self.create_event(
+                    task, "training_debug_image", 0, url=f"{url_prefix}next_run_0.txt"
+                ),
+                self.create_event(
+                    task, "training_debug_image", 5, url=f"{url_prefix}next_run_5.txt"
+                ),
+                self.create_event(
+                    task, "training_stats_scalar", 10, value=1, timestamp=0
+                ),
+            ]
+        )
+
+        keys = self._wait_for_event_keys(
+            task,
+            lambda keys: not (keys & deleted),
+            timeout_sec=self.reset_events_deletion_timeout_sec,
+            message=(
+                "The events of the run before the reset were not deleted. Needs the "
+                "async_urls_delete service running with "
+                "services.async_urls_delete.events_async enabled, or a backlog of "
+                "queued deletions"
+            ),
+        )
+        self.assertEqual(keys, next_run)
+
+    def _event_keys(self, task) -> Set[Tuple[str, int, str]]:
+        events = self.api.events.get_task_events(task=task, batch_size=1000).events
+        return {(ev["type"], ev["iter"], ev.get("url", "")) for ev in events}
+
+    def _wait_for_event_keys(
+        self, task, condition, timeout_sec: float, message: str
+    ) -> Set[Tuple[str, int, str]]:
+        deadline = monotonic() + timeout_sec
+        while True:
+            keys = self._event_keys(task)
+            if condition(keys):
+                return keys
+            if monotonic() > deadline:
+                self.fail(f"{message}. The events found: {sorted(keys)}")
+            sleep(1)
+
     # ----- end async event-collection tests -----
 
     def create_task_with_data(
@@ -460,6 +548,10 @@ class TestTasksResetDelete(TestService):
 
     name = "test task delete"
     delete_params = dict(can_fail=True, force=True)
+    # the async_urls_delete service processes one queued events deletion per pass and
+    # sleeps 10s when idle. Every task deleted earlier in the run queues a deletion
+    # ahead of the reset's one, and a failed one is retried only after 60s
+    reset_events_deletion_timeout_sec = 600
 
     def new_task(self, **kwargs):
         self.update_missing(
