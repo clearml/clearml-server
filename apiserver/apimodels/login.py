@@ -12,9 +12,6 @@ class GetSupportedModesRequest(Base):
 
 class BasicGuestMode(Base):
     enabled = BoolField(default=False)
-    name = StringField()
-    username = StringField()
-    password = StringField()
 
 
 class BasicMode(Base):

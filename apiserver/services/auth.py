@@ -232,18 +232,11 @@ def fixed_users_mode(call: APICall, *_, **__):
         if error
     }
 
-    data = {
+    call.result.data = {
         "enabled": FixedUser.enabled(),
         "guest": {"enabled": FixedUser.guest_enabled()},
         "server_errors": server_errors,
     }
-    guest_user = FixedUser.get_guest_user()
-    if guest_user:
-        data["guest"]["name"] = guest_user.name
-        data["guest"]["username"] = guest_user.username
-        data["guest"]["password"] = guest_user.password
-
-    call.result.data = data
 
 
 def _is_protected_user(user_id):
