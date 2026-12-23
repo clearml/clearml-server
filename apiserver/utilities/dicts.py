@@ -41,7 +41,7 @@ class GetItem(Protocol):
 
 
 def nested_get(
-    dictionary: GetItem,
+    dictionary: GetItem | dict,
     path: Sequence[str],
     default: Optional[Union[Any, Callable]] = None,
 ) -> Any:

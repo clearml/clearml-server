@@ -356,6 +356,7 @@ class DeleteModelsRequest(TaskRequest):
 class GetAllReq(models.Base):
     allow_public = BoolField(default=True)
     search_hidden = BoolField(default=False)
+    include_hidden_projects = BoolField(default=False)
 
 
 class UpdateTagsRequest(BatchRequest):

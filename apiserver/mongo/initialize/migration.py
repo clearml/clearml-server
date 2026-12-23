@@ -1,4 +1,5 @@
 import importlib.util
+import re
 from datetime import datetime
 from inspect import signature
 from logging import Logger
@@ -14,10 +15,11 @@ from apiserver.database import Database
 from apiserver.database.model.version import Version as DatabaseVersion
 from apiserver.utilities.dicts import nested_get
 
+log = config.logger(__file__)
 _migrations = "migrations"
 _parent_dir = Path(__file__).resolve().parents[1]
 _migration_dir = _parent_dir / _migrations
-log = config.logger(__file__)
+_migration_file_pattern = re.compile("^[0-9]+_[0-9]+_[0-9]+(_(pre|post)[0-9]+)?$")
 
 
 def check_mongo_empty() -> bool:
@@ -94,6 +96,7 @@ def _apply_migrations(log: Logger):
             for ver, path in (
                 (parse(f.stem.replace("_", ".")), f)
                 for f in _migration_dir.glob("*.py")
+                if _migration_file_pattern.match(f.stem)
             )
             if ver > last_version
         }
