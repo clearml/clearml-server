@@ -183,8 +183,10 @@ class Task(AttributedDocument):
             "status_changed",
             "models.input.model",
             ("company", "name"),
+            ("company", "created"),
             ("company", "status", "type"),
-            ("company", "last_update", "system_tags"),
+            ("company", "last_update"),
+            ("company", "system_tags", "type", "last_update"),
             ("company", "type", "system_tags", "status"),
             ("company", "project", "type", "system_tags", "status"),
             ("status", "last_update"),  # for maintenance tasks
