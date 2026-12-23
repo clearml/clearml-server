@@ -122,6 +122,15 @@ def _get_full_path(path: str) -> Optional[Path]:
     return Path(path_str)
 
 
+def _is_upload_folder_or_parent(full_path: Path) -> bool:
+    """
+    Whether the path resolves to the upload folder itself or to one of its parents,
+    e.g. "." or "a/..", or a symlink leading there
+    """
+    upload_folder = Path(os.path.realpath(app.config["UPLOAD_FOLDER"]))
+    return upload_folder.is_relative_to(os.path.realpath(full_path))
+
+
 @app.route("/<path:path>", methods=["DELETE"])
 def delete(path):
     if auth_handler:
@@ -168,6 +177,11 @@ def batch_delete():
 
         if not (full_path and full_path.exists()):
             record_error("Not found", file, path)
+            continue
+
+        if _is_upload_folder_or_parent(full_path):
+            # would delete all the stored data
+            record_error("Empty path not allowed", file, path)
             continue
 
         try:
