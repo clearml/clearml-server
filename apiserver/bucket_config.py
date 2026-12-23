@@ -261,6 +261,11 @@ class S3BucketConfigurations(BaseBucketConfigurations):
             extra_args=self._default_extra_args,
             profile=self._default_profile,
             secure=self._default_secure,
+            # `from_config` parses a top-level `verify` but nothing passed it
+            # on, so this config always carried `verify=None` - which boto3
+            # reads as full TLS verification, re-enabling what an endpoint with
+            # an internally issued certificate had switched off
+            verify=self._default_verify,
         )
 
 
