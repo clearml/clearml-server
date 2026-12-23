@@ -77,6 +77,29 @@ if not max_deletions_in_flight or max_deletions_in_flight <= 0:
 max_records_per_drain = conf.get("max_records_per_drain", 100)
 if not max_records_per_drain or max_records_per_drain <= 0:
     max_records_per_drain = 100
+# how long the loop sleeps when it has nothing to do and no watched deletion is due sooner
+idle_sleep = timedelta(seconds=10)
+# shorter than this the polls of a few deletions would add up to a steady load on ES
+min_es_task_first_poll = timedelta(seconds=0.5)
+
+
+def get_es_task_first_poll(
+    first_poll_sec: float, poll_interval: timedelta
+) -> timedelta:
+    """
+    The wait before the first poll of a deletion, which grows from there up to the poll
+    interval. A value that is not positive, or not below that interval, means a fixed
+    interval, and a smaller positive one is raised to min_es_task_first_poll
+    """
+    if first_poll_sec <= 0:
+        return poll_interval
+    first_poll = max(timedelta(seconds=first_poll_sec), min_es_task_first_poll)
+    return min(first_poll, poll_interval)
+
+
+es_task_first_poll = get_es_task_first_poll(
+    conf.get("es_task_first_poll_sec", 1), es_task_poll_interval
+)
 max_failed_records = conf.get("max_failed_records", 100000) or 0
 max_failed_check_interval = timedelta(
     seconds=conf.get("max_failed_check_interval_sec", 600)
@@ -761,6 +784,35 @@ def reclaim_abandoned_event_deletions(now: datetime):
         )
 
 
+def es_task_poll_wait(started: Optional[datetime], now: datetime) -> timedelta:
+    """
+    How long to wait before asking ES again about a deletion started at 'started': half
+    of the time it has been running so far, between es_task_first_poll_sec and
+    es_task_poll_interval_sec. A short deletion is found finished soon after it is, so
+    its record does not hold a place under the in flight ceiling for a whole poll
+    interval after it is done, while a long one is soon asked about once per interval.
+    The time a finished deletion still holds its place is about half of its run.
+
+    A record without a start time is asked about once per interval. A start in the
+    future (clock skew between the workers) gives the shortest wait
+    """
+    if not started:
+        return es_task_poll_interval
+    return min(max((now - started) / 2, es_task_first_poll), es_task_poll_interval)
+
+
+def es_task_checked_stamp(started: Optional[datetime], now: datetime) -> datetime:
+    """
+    The es_task_checked to write so that the selection takes the record again
+    es_task_poll_wait from now. The selection asks for es_task_checked older than
+    es_task_poll_interval_sec, so the stamp is moved back by the difference rather than
+    the selection being changed or a due time of its own being stored: a worker of the
+    previous version reads the same field with the same rule and so keeps the schedule
+    too, and neither a rolling upgrade nor a rollback needs anything
+    """
+    return now - es_task_poll_interval + es_task_poll_wait(started, now)
+
+
 def start_events_deletion(record: TaskEventsToDelete) -> bool:
     """
     Collect the event urls, schedule them for deletion and only then hand the events
@@ -847,7 +899,7 @@ def start_events_deletion(record: TaskEventsToDelete) -> bool:
             record.update(
                 es_task_ids=op_ids,
                 es_task_started=now,
-                es_task_checked=now,
+                es_task_checked=es_task_checked_stamp(now, now),
                 es_task_incomplete=True,
                 unset__es_task_progress=1,
                 unset__es_task_progressed=1,
@@ -869,7 +921,7 @@ def start_events_deletion(record: TaskEventsToDelete) -> bool:
     record.update(
         es_task_ids=op_ids,
         es_task_started=now,
-        es_task_checked=now,
+        es_task_checked=es_task_checked_stamp(now, now),
         # the new ES tasks count from zero, so a mark left by a previous round would read
         # as a stall until the deletion climbed past it
         unset__es_task_progress=1,
@@ -985,9 +1037,10 @@ def poll_events_deletion(
         except (ApiError, TransportError) as ex:
             # a failure to ask says nothing about the deletion, which keeps running in ES
             # either way, so no retry is consumed for it. The watch is up to
-            # es_task_max_wait_sec long at one poll every es_task_poll_interval_sec -
-            # thousands of polls - so counting these would make max_retries transient
-            # blips near certain and would abandon a perfectly healthy deletion.
+            # es_task_max_wait_sec long at no fewer than one poll every
+            # es_task_poll_interval_sec - thousands of polls - so counting these would
+            # make max_retries transient blips near certain and would abandon a perfectly
+            # healthy deletion.
             # Measured from the last progress seen, like the stall below, so that a long
             # deletion is not given up on at the first blip after es_task_max_wait_sec
             if now - (record.es_task_progressed or record.es_task_started) > (
@@ -1021,6 +1074,9 @@ def poll_events_deletion(
                 es_task_ids=[
                     task_id for task_id in record.es_task_ids if task_id not in finished
                 ],
+                # the full interval rather than the growing schedule: ES that cannot
+                # be asked now is not likely to answer in a second, and an outage would
+                # otherwise be a burst of warnings for every deletion being watched
                 es_task_checked=now,
                 status=TaskEventsDeleteStatus.created,
                 unset__processing_since=1,
@@ -1156,7 +1212,7 @@ def poll_events_deletion(
         # about what is still running
         record.update(
             es_task_ids=pending,
-            es_task_checked=now,
+            es_task_checked=es_task_checked_stamp(record.es_task_started, now),
             es_task_progress=pending_progress,
             es_task_progressed=progressed,
             **({"es_task_incomplete": True} if missing else {}),
@@ -1199,6 +1255,39 @@ def count_events_deletions_in_flight() -> int:
     than scanning the backlog
     """
     return TaskEventsToDelete.objects(events_deletions_in_flight_query()).count()
+
+
+def events_deletions_in_flight_and_next_due() -> Tuple[int, Optional[datetime]]:
+    """
+    The same count as count_events_deletions_in_flight and, from the same read, the
+    earliest time one of those deletions is due to be asked about again, so that an idle
+    loop can sleep until then rather than for its fixed interval. None when none of them
+    is waiting to be asked about.
+
+    Due is when the selection in process_task_events_to_delete takes the record again:
+    once both es_task_checked and last_failure_time are old enough. A claimed record is
+    left out of it, a worker is handling it right now
+    """
+    in_flight = 0
+    next_due = None
+    for record in TaskEventsToDelete.objects(events_deletions_in_flight_query()).only(
+        "status", "retry_count", "es_task_checked", "last_failure_time"
+    ):
+        in_flight += 1
+        if (
+            record.status != TaskEventsDeleteStatus.created
+            or record.retry_count >= max_retries
+        ):
+            continue
+        due = datetime.min
+        if record.es_task_checked:
+            due = max(due, record.es_task_checked + es_task_poll_interval)
+        if record.last_failure_time:
+            due = max(due, record.last_failure_time + retry_timeout)
+        if next_due is None or due < next_due:
+            next_due = due
+
+    return in_flight, next_due
 
 
 def split_oversized_record(record: TaskEventsToDelete) -> TaskEventsToDelete:
@@ -1275,7 +1364,8 @@ def process_task_events_to_delete(
         )
         # a record already waiting on its ES tasks is asked again only once the poll
         # interval has passed since its es_task_checked, so that watching a long
-        # deletion does not spin
+        # deletion does not spin. The stamp is moved back for a deletion that has not
+        # been running for long, see es_task_checked_stamp
         & (
             Q(es_task_checked__exists=False)
             | Q(es_task_checked__lt=now - es_task_poll_interval)
@@ -1369,10 +1459,13 @@ def process_task_events_to_delete(
     return True
 
 
-def drain_task_events_to_delete() -> int:
+def drain_task_events_to_delete(next_due: Optional[list] = None) -> int:
     """
     Move every record that is due one step, instead of one record per loop iteration.
-    Returns the number of records that were taken.
+    Returns the number of records that were taken. When 'next_due' is given, the
+    earliest time a watched deletion is due to be asked about again is added to it, if
+    there is one. It is read before the records are taken, so it holds for a drain that
+    took none, which is the one the loop then sleeps after.
 
     A record is one chunk of a deletion rather than a whole call's worth of entities, so
     a single project purge queues many of them: at one record per iteration, with the
@@ -1381,10 +1474,12 @@ def drain_task_events_to_delete() -> int:
     This cannot spin, because every outcome of a pass makes the record it touched
     unselectable for a while: starting a deletion and polling one both stamp
     es_task_checked, which the selection requires to be older than
-    es_task_poll_interval_sec; a failure stamps last_failure_time, which it requires
+    es_task_poll_interval_sec, so that the record is due again no sooner than
+    es_task_first_poll_sec later; a failure stamps last_failure_time, which it requires
     to be older than retry_timeout_sec; a finished deletion takes its record with it;
     and a record that may not start yet is not selected at all. So the drain touches
-    each record at most once and then finds nothing.
+    each record at most once per es_task_first_poll_sec - in practice once - and then
+    finds nothing.
 
     The bound is for the records that are done in a single pass - the ones whose entities
     have no events left own no ES task, so the in flight ceiling does not pace them and
@@ -1399,8 +1494,12 @@ def drain_task_events_to_delete() -> int:
     # is taken again when a poll of this drain finds a deletion finished, so that its
     # place goes to the next record of the same drain. Counted rather than subtracted:
     # the finished deletion may have been started by another worker after the count, and
-    # taking it off would put the count below the truth
-    in_flight = count_events_deletions_in_flight()
+    # taking it off would put the count below the truth. One that another worker finds
+    # finished keeps its place until the next count - the error is a pass late rather
+    # than a deletion too many
+    in_flight, due = events_deletions_in_flight_and_next_due()
+    if next_due is not None and due:
+        next_due.append(due)
 
     processed = 0
     finished_ids = []
@@ -1444,6 +1543,18 @@ def reap_es_tasks_if_due():
     reap_completed_es_tasks(event_bll.es)
 
 
+def idle_sleep_sec(next_due: Optional[datetime], now: datetime) -> float:
+    """
+    How long the loop sleeps when it found nothing to do: until the next watched
+    deletion is due, but no longer than idle_sleep, which is also the sleep when none
+    is watched, and no shorter than es_task_first_poll_sec, so that a record that is
+    already due by the time this is asked does not turn the loop into a busy one
+    """
+    if not next_due:
+        return idle_sleep.total_seconds()
+    return min(max(next_due - now, es_task_first_poll), idle_sleep).total_seconds()
+
+
 def run_delete_loop(fileserver_host: str):
     storage_helpers = {
         StorageType.fileserver: partial(
@@ -1473,7 +1584,8 @@ def run_delete_loop(fileserver_host: str):
         )
 
         # Phase 1: Process pending event collection and deletion
-        processed_records = drain_task_events_to_delete()
+        next_due = []
+        processed_records = drain_task_events_to_delete(next_due=next_due)
 
         # Phase 2: Process pending URL deletions from storage
         now = datetime.utcnow()
@@ -1495,9 +1607,12 @@ def run_delete_loop(fileserver_host: str):
             # the sleep is for an idle service. As long as either phase found something
             # to do the next pass starts at once: the events phase stops at its bound
             # with the queue still full, and the records it just handled are held back by
-            # their own poll interval rather than by this
+            # their own poll interval rather than by this. An idle one sleeps until the
+            # next watched deletion is due rather than past it, so that a short deletion
+            # is found finished when its poll comes up and not up to 10s later
             if not processed_records:
-                sleep(10)
+                due = next_due[0] if next_due else None
+                sleep(idle_sleep_sec(due, datetime.utcnow()))
             continue
 
         company = url_to_delete.company

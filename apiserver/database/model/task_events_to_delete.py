@@ -60,7 +60,10 @@ class TaskEventsToDelete(AttributedDocument):
     # instead of starting the deletion a second time over the same events
     es_task_ids = ListField(StringField())
     es_task_started = DateTimeField()
-    # the record is asked about again once this is older than es_task_poll_interval_sec
+    # the poll schedule: the record is asked about again once this is older than
+    # es_task_poll_interval_sec. Not necessarily the time of the last poll: it is set
+    # back from that when the next poll is to come sooner, as it does early in a
+    # deletion
     es_task_checked = DateTimeField()
     # how far the ES tasks of this record had got at the last poll, and when that last
     # advanced. The watch gives up on a deletion that stopped making progress rather than
