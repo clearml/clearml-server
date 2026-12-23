@@ -65,17 +65,18 @@ if __name__ == '__main__':
         print(f"Error parsing JSON file {args.input_file.name}: {str(ex)}")
         exit(1)
 
-    def parse_value(k, v):
+    def parse_value(v):
+        # A value that is not valid JSON is taken as a plain string, so that
+        # string values do not have to be quoted in the environment
         try:
             return json.loads(v)
-        except json.JSONDecodeError as ex:
-            print(f"Error parsing {k} JSON value `{v}`: {str(ex)}")
-            exit(2)
+        except json.JSONDecodeError:
+            return v
 
     prefix = args.prefix + args.sep
 
     env_vars = {
-        k.lstrip(prefix): parse_value(k, v) if args.parse_env else v
+        k.lstrip(prefix): parse_value(v) if args.parse_env else v
         for k, v in environ.items() if k.startswith(prefix)
     }
 
