@@ -107,6 +107,7 @@ class GetMixin(PropsMixin):
         ("_any_", "_or_"): lambda a, b: a | b,
         ("_all_", "_and_"): lambda a, b: a & b,
     }
+    _prohibited_query_operators = ("$where", "$function", "$accumulator", "$expr")
 
     @attr.s(auto_attribs=True)
     class MultiFieldParameters:
@@ -488,12 +489,19 @@ class GetMixin(PropsMixin):
                 ).items():
                     query &= cls.get_range_field_query(field, data)
 
+                prohibited = cls._prohibited_query_operators
                 for field, data in cls._pop_matching_params(
                     patterns=opts.fields or [], parameters=parameters
                 ).items():
+                    found = isinstance(data, (dict, list)) and research(
+                        data, lambda _, key, __: key in prohibited
+                    )
+                    if found:
+                        raise errors.bad_request.ValidationError(
+                            f"Operator {found[0][0][-1]} is not allowed in the query",
+                            field=field,
+                        )
                     if "._" in field or "_." in field:
-                        if research(data, lambda _, key, __: key == "$where"):
-                            raise errors.bad_request.ValidationError("$where clause is not allowed in query")
                         query &= RegexQ(__raw__={field: data})
                     else:
                         dict_query[field.replace(".", "__")] = data
@@ -517,6 +525,11 @@ class GetMixin(PropsMixin):
                             raise MakeGetAllQueryError("incorrect field format", field)
                         if not data.fields:
                             break
+                        # these are field names, never operators, unlike the values above
+                        if any(f.startswith("$") for f in data.fields):
+                            raise errors.bad_request.ValidationError(
+                                f"Operators are not allowed as {field} fields"
+                            )
                         if data.pattern is not None:
                             if any("._" in f for f in data.fields):
                                 q = reduce(
