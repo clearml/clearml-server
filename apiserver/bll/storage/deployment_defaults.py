@@ -16,6 +16,7 @@ only reads the deployment one, which is a process-wide cache.
 """
 
 from copy import copy
+from typing import Set
 
 from apiserver.bucket_config import (
     S3BucketConfigurations,
@@ -82,6 +83,17 @@ def with_aws_deployment_defaults(
     return company
 
 
+def _gs_prefix_covered(prefix: str, covering: Set[str]) -> bool:
+    """
+    Whether one of the covering prefixes is this Google bucket prefix or a
+    path above it: gs://b covers gs://b/sub1, which does not cover gs://b/sub2
+    """
+    for other in covering:
+        if prefix == other or prefix.startswith(f"{other}/"):
+            return True
+    return False
+
+
 def with_gs_deployment_defaults(
     company: GSBucketConfigurations, deployment: GSBucketConfigurations
 ) -> GSBucketConfigurations:
@@ -95,11 +107,15 @@ def with_gs_deployment_defaults(
     for bucket in company._buckets:
         company.update_config_with_defaults(bucket)
 
+    # an entry is identified by the prefix it matches, gs://<bucket>/<subdir>:
+    # the deployment's entries for other subdirs of a listed bucket are kept, the
+    # ones a company entry covers (the same prefix or one under it) are not
+    prefix_of = company._get_prefix_from_bucket_config
     listed = set()
     for bucket in company._buckets:
-        listed.add(bucket.bucket)
+        listed.add(prefix_of(bucket))
     for bucket in deployment._buckets:
-        if bucket.bucket not in listed:
+        if not _gs_prefix_covered(prefix_of(bucket), listed):
             company._buckets.append(copy(bucket))
 
     company._update_prefixes()
