@@ -194,7 +194,7 @@ class WorkerBLL:
 
                     entry.project = None
                     if task.project:
-                        project = Project.objects(id=task.project).only("name").first()
+                        project = Project.objects(id=task.project, company=company_id).only("name").first()
                         if project:
                             entry.project = IdNameEntry(
                                 id=project.id, name=project.name

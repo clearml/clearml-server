@@ -250,7 +250,7 @@ def cleanup_task(
     :return: count of delete and modified items
     """
     published_models, draft_models, in_use_model_ids = verify_task_children_and_ouptuts(
-        task, force
+        company, task, force
     )
     artifact_urls = (
         {
@@ -282,11 +282,11 @@ def cleanup_task(
         if delete_output_models and allow_delete:
             model_ids = list({m.id for m in models if m.id not in in_use_model_ids})
             if model_ids:
-                deleted_models += Model.objects(id__in=model_ids).delete()
+                deleted_models += Model.objects(id__in=model_ids, company=company).delete()
                 deleted_model_ids.update(model_ids)
 
             if in_use_model_ids:
-                Model.objects(id__in=list(in_use_model_ids)).update(
+                Model.objects(id__in=list(in_use_model_ids), company=company).update(
                     unset__task=1,
                     set__last_change=now,
                     set__last_changed_by=user,
@@ -294,13 +294,13 @@ def cleanup_task(
             continue
 
         if update_children:
-            updated_models += Model.objects(id__in=[m.id for m in models]).update(
+            updated_models += Model.objects(id__in=[m.id for m in models], company=company).update(
                 task=deleted_task_id,
                 last_change=now,
                 last_changed_by=user,
             )
         else:
-            Model.objects(id__in=[m.id for m in models]).update(
+            Model.objects(id__in=[m.id for m in models], company=company).update(
                 unset__task=1,
                 set__last_change=now,
                 set__last_changed_by=user,
@@ -319,7 +319,7 @@ def cleanup_task(
 
 
 def verify_task_children_and_ouptuts(
-    task, force: bool
+    company, task, force: bool
 ) -> Tuple[Sequence[Model], Sequence[Model], Set[str]]:
     if not force:
         published_children_count = Task.objects(
@@ -334,7 +334,7 @@ def verify_task_children_and_ouptuts(
 
     model_fields = ["id", "ready", "uri"]
     published_models, draft_models = partition(
-        Model.objects(task=task.id).only(*model_fields),
+        Model.objects(task=task.id, company=company).only(*model_fields),
         key=attrgetter("ready"),
     )
     if not force and published_models:

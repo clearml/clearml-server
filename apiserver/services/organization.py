@@ -398,7 +398,8 @@ def download_for_get_all(call: APICall, company, request: DownloadForGetAllReque
             projects = projects[0]
             if projects is None:
                 return "root"
-        project: Project = Project.objects(id=projects).only("basename").first()
+        companies = [company, "", None] if request.allow_public else [company]
+        project: Project = Project.objects(id=projects, company__in=companies).only("basename").first()
         if not project:
             return
 
@@ -413,6 +414,11 @@ def download_for_get_all(call: APICall, company, request: DownloadForGetAllReque
 
 @endpoint("organization.get_project_workloads")
 def get_project_workloads(call: APICall, company, request: GetProjectWorkloadsRequest):
+    if missing := set(request.projects).difference(
+        Project.objects(company=company, id__in=request.projects).scalar("id")
+    ):
+        raise errors.bad_request.InvalidProjectId(ids=list(missing))
+
     call.result.data = ProjectWorkloads.get_project_workloads(
         company,
         project_ids=request.projects,

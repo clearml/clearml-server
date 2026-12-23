@@ -166,7 +166,7 @@ def update_user(user_id, company_id, data: dict) -> Tuple[int, dict]:
             k: v for k, v in partial_update_dict.items() if k in auth_user_update_fields
         }
         if auth_update:
-            AuthUser.objects(id=user_id).update(**auth_update)
+            AuthUser.objects(id=user_id, company=company_id).update(**auth_update)
 
     return ret
 

@@ -2,6 +2,7 @@ from typing import Union, Sequence
 
 from mongoengine import Q
 
+from apiserver.apierrors import errors
 from apiserver.apimodels.base import UpdateResponse
 from apiserver.apimodels.queues import (
     GetDefaultResp,
@@ -168,6 +169,7 @@ def update_added_task_properties(queue: str, task: str, update_execution_queue: 
 
 @endpoint("queues.move_task_to_queue")
 def move_task_to_queue(call: APICall, company_id, request: MoveTaskToQueueRequest):
+    _validate_company_task(company_id=company_id, task_id=request.task)
     removed = queue_bll.remove_task(
         company_id=company_id,
         user_id=call.identity.user,
@@ -201,8 +203,14 @@ def move_task_to_queue(call: APICall, company_id, request: MoveTaskToQueueReques
     call.result.data = {"moved": 1}
 
 
+def _validate_company_task(company_id: str, task_id: str):
+    if not Task.objects(id=task_id, company=company_id).scalar("id"):
+        raise errors.bad_request.InvalidTaskId(id=task_id, company=company_id)
+
+
 @endpoint("queues.add_task", min_version="2.4")
 def add_task(call: APICall, company_id, request: AddTaskRequest):
+    _validate_company_task(company_id=company_id, task_id=request.task)
     queue_bll.add_task(
         company_id=company_id, queue_id=request.queue, task_id=request.task
     )

@@ -116,7 +116,7 @@ class ModelBLL:
             )
 
         if model.task:
-            task = Task.objects(id=model.task).first()
+            task = Task.objects(id=model.task, company=company_id).first()
             if task:
                 now = datetime.utcnow()
                 if task.status == TaskStatus.published:
@@ -230,8 +230,8 @@ class ModelBLL:
                     model_events=True,
                 )
 
-        ret = Model.objects(id=model_id).update_one(**updates)
+        ret = Model.objects(id=model_id, company=company_id).update_one(**updates)
         if ret and raw_updates:
-            Model.objects(id=model_id).update_one(__raw__=[{"$set": raw_updates}])
+            Model.objects(id=model_id, company=company_id).update_one(__raw__=[{"$set": raw_updates}])
 
         return ret

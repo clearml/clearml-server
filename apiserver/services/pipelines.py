@@ -29,11 +29,11 @@ task_bll = TaskBLL()
 queue_bll = QueueBLL()
 
 
-def _update_task_name(task: Task, version: int):
+def _update_task_name(company_id: str, task: Task, version: int):
     if not task or not task.project:
         return
 
-    project = Project.objects(id=task.project).only("name").first()
+    project = Project.objects(id=task.project, company=company_id).only("name").first()
     if not project:
         return
 
@@ -41,7 +41,7 @@ def _update_task_name(task: Task, version: int):
     name_mask = re.compile(rf"{re.escape(name_prefix)}( #\d+)?$")
     if not version:
         version = Task.objects(
-            project=task.project, system_tags__in=["pipeline"], name=name_mask
+            project=task.project, company=company_id, system_tags__in=["pipeline"], name=name_mask
         ).count()
     new_name = f"{name_prefix} #{version}" if version > 0 else name_prefix
     task.update(name=new_name)
@@ -199,7 +199,7 @@ def start_pipeline(call: APICall, company_id: str, request: StartPipelineRequest
         new_project_system_tags=new_project_system_tags,
     )
 
-    _update_task_name(task, request.new_pipeline_version)
+    _update_task_name(company_id, task, request.new_pipeline_version)
 
     queued, res = enqueue_task(
         task_id=task.id,

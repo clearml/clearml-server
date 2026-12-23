@@ -508,7 +508,7 @@ class TaskBLL:
             **extra_updates,
         )
         if ret and raw_updates:
-            Task.objects(id=task_id).update_one(__raw__=[{"$set": raw_updates}])
+            Task.objects(id=task_id, company=company_id).update_one(__raw__=[{"$set": raw_updates}])
 
         return ret
 
