@@ -873,7 +873,11 @@ class GetMixin(PropsMixin):
 
     @classmethod
     def get_ordering(cls, parameters: dict) -> Optional[Sequence[str]]:
-        return parameters.get(cls._ordering_key)
+        ordering = parameters.get(cls._ordering_key)
+        if isinstance(ordering, str):
+            ordering = [ordering]
+
+        return ordering
 
     @classmethod
     def set_ordering(cls, parameters: dict, value: Sequence[str]) -> Sequence[str]:
