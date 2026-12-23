@@ -151,9 +151,9 @@ Then restart all the apiserver and async_delete containers together. All users h
 clients that use access keys get new tokens by themselves.
 
 The fileserver caches the tokens it validated in Redis, so a token validated before the change stays accepted by the 
-fileserver until `fileserver.auth.tokens_cache_threshold_sec` (12 hours by default) has passed. To cut that short, 
-delete the `token_*` keys in the fileserver's Redis database (db 8 by default), e.g. 
-`redis-cli -n 8 --scan --pattern 'token_*' | xargs -r redis-cli -n 8 del`.
+fileserver until `fileserver.auth.tokens_cache_threshold_sec` (5 minutes by default, never beyond the token's own 
+expiration) has passed. To cut that short, delete the `fs_token_*` keys in the fileserver's Redis database (db 8 by 
+default), e.g. `redis-cli -n 8 --scan --pattern 'fs_token_*' | xargs -r redis-cli -n 8 del`.
 
 **Helm**: the public chart sets `clearml.secureAuthTokenSecret` to a published value. On a new installation it is 
 ignored and a key is generated; on an existing one it keeps working with a warning until it is replaced as above.
