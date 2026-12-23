@@ -1162,7 +1162,7 @@ class EventBLL(object):
             return {
                 "wait_for_completion": False,
                 "requests_per_second": config.get(
-                    "services.events.max_async_deleted_events_per_sec", 1000
+                    "services.events.max_async_deleted_events_per_sec", 10000
                 ),
             }
 
