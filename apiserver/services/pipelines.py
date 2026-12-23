@@ -163,26 +163,31 @@ def check_new_run(call: APICall, company: str, request: CheckNewRunRequest):
 
 @endpoint("pipelines.start_pipeline")
 def start_pipeline(call: APICall, company_id: str, request: StartPipelineRequest):
-    runtime = None
+    runtime = {}
+    hyperparams_overrides = {}
     if request.new_pipeline_version:
         try:
             version.parse(request.new_pipeline_version)
         except Exception as ex:
             raise errors.bad_request.ValidationError(f"Invalid pipeline version: {str(ex)}")
 
-        runtime = {"version": request.new_pipeline_version}
-
-    hyperparams = None
-    if request.args:
-        hyperparams = {
-            "Args": {
-                str(arg.name): {
-                    "section": "Args",
-                    "name": str(arg.name),
-                    "value": str(arg.value),
-                }
-                for arg in request.args or []
+        runtime["version"] = request.new_pipeline_version
+        hyperparams_overrides["properties"] = {
+            "version": {
+                "section": "properties",
+                "name": "version",
+                "value": request.new_pipeline_version,
             }
+        }
+
+    if request.args:
+        hyperparams_overrides["Args"] = {
+            str(arg.name): {
+                "section": "Args",
+                "name": str(arg.name),
+                "value": str(arg.value),
+            }
+            for arg in request.args or []
         }
 
     controller_task = _validate_controller_task(
@@ -204,8 +209,8 @@ def start_pipeline(call: APICall, company_id: str, request: StartPipelineRequest
         company_id=company_id,
         user_id=call.identity.user,
         task_id=request.task,
-        runtime=runtime,
-        hyperparams_overrides=hyperparams,
+        runtime=runtime or None,
+        hyperparams_overrides=hyperparams_overrides or None,
         new_project_name=target_project_name,
         new_project_system_tags=new_project_system_tags,
     )
