@@ -450,6 +450,6 @@ class HistoryDebugImageIterator:
                 for variant_bucket in nested_get(metric_bucket, ("variants", "buckets"))
             ]
             for metric_bucket in nested_get(
-                es_res, ("aggregations", "metrics", "buckets")
+                es_res, ("aggregations", "metrics", "buckets"), default=[]
             )
         }

@@ -244,7 +244,7 @@ class HistoryPlotsIterator:
                 int(metric_bucket["last_iter"]["value"]),
             )
             for metric_bucket in nested_get(
-                es_res, ("aggregations", "metrics", "buckets")
+                es_res, ("aggregations", "metrics", "buckets"), default=[]
             )
         }
 
