@@ -3,6 +3,7 @@ from datetime import timedelta
 from operator import itemgetter
 from typing import Sequence
 
+from apiserver.apierrors import errors
 from apiserver.tests.api_client import AttrDict
 from apiserver.tests.automated import TestService, utc_now_tz_aware
 
@@ -49,6 +50,9 @@ class TestQueues(TestService):
         for task in tasks:
             self.api.tasks.enqueue(task=task, queue=queue1)
 
+        queue = self.api.queues.get_by_task_id(task=tasks[0])
+        self.assertEqual(queue.id, queue1)
+
         # remove task with and without status update
         res = self.api.queues.remove_task(task=tasks[0], queue=queue1)
         self.assertEqual(res.removed, 1)
@@ -63,6 +67,9 @@ class TestQueues(TestService):
 
         res = self.api.queues.get_by_id(queue=queue1)
         self.assertQueueTasks(res.queue, [])
+
+        with self.api.raises(errors.bad_request.InvalidId):
+            self.api.queues.get_by_task_id(task=tasks[0])
 
         # add task
         res = self.api.queues.add_task(queue=queue2, task=tasks[0])
