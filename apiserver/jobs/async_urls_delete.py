@@ -42,6 +42,8 @@ from apiserver.bll.event.event_bll import max_entities_per_delete
 from apiserver.bll.event.event_common import EventsCutoff
 from apiserver.bll.storage import StorageBLL
 from apiserver.bll.task.task_cleanup import (
+    async_delete_heartbeat_ttl_sec,
+    mark_async_delete_service_alive,
     collect_event_urls,
     schedule_for_delete,
     split_by_existence,
@@ -1673,6 +1675,7 @@ def drain_task_events_to_delete(next_due: Optional[list] = None) -> int:
     started_ids = []
     small_started_ids = []
     while processed < max_records_per_drain:
+        heartbeat_if_due()
         if not process_task_events_to_delete(
             in_flight,
             finished_ids=finished_ids,
@@ -1718,6 +1721,31 @@ def reap_es_tasks_if_due():
     reap_completed_es_tasks(event_bll.es)
 
 
+# how often the heartbeat is written, well within its ttl, so that a slow pass does not
+# let it expire
+heartbeat_interval = timedelta(seconds=min(30, async_delete_heartbeat_ttl_sec() / 4))
+_heartbeat_written = None
+
+
+def heartbeat_if_due():
+    """
+    Tell the apiserver that the service runs, see should_schedule_events_delete. Written
+    from the loop and from the drain, so that a long drain keeps it alive. A pass that
+    outlives the ttl in one step - a long url collection or a large url deletion - lets
+    it expire meanwhile, and the apiserver then deletes the large batches inline, as it
+    did before the service took them
+    """
+    global _heartbeat_written
+    now = datetime.utcnow()
+    if _heartbeat_written and now - _heartbeat_written < heartbeat_interval:
+        return
+    _heartbeat_written = now
+    try:
+        mark_async_delete_service_alive()
+    except Exception as ex:
+        log.warning(f"Failed writing the service heartbeat: {ex}")
+
+
 def idle_sleep_sec(next_due: Optional[datetime], now: datetime) -> float:
     """
     How long the loop sleeps when it found nothing to do: until the next watched
@@ -1744,6 +1772,7 @@ def run_delete_loop(fileserver_host: str):
         # any apiserver, which then finds the guard closed and returns. The call in
         # by_query_client stays as the fallback for a deployment not running this service
         reap_es_tasks_if_due()
+        heartbeat_if_due()
 
         housekeep_failed_records(
             TaskEventsToDelete,
