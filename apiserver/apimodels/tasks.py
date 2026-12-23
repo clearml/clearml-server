@@ -2,7 +2,7 @@ from typing import Sequence
 
 from jsonmodels import models
 from jsonmodels.fields import StringField, BoolField, IntField, EmbeddedField
-from jsonmodels.validators import Enum, Length
+from jsonmodels.validators import Enum, Length, Min
 
 from apiserver.apimodels import DictField, ListField
 from apiserver.apimodels.base import UpdateResponse
@@ -362,3 +362,8 @@ class GetAllReq(models.Base):
 class UpdateTagsRequest(BatchRequest):
     add_tags = ListField([str])
     remove_tags = ListField([str])
+
+
+class UpdateIterationRequest(TaskRequest):
+    iteration = IntField(validators=[Min(0)])
+    override_iteration = BoolField(default=False)

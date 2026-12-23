@@ -38,7 +38,7 @@ class TestTaskModels(TestService):
         modified_input[0]["model"] = "Test"
         self.assertModels(task, modified_input, output_models)
 
-        # add_or_update new mode
+        # add_or_update new model
         res = self.api.tasks.add_or_update_model(
             task=task, name="output3", type="output", model="TestOutput"
         )

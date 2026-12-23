@@ -71,6 +71,7 @@ from apiserver.apimodels.tasks import (
     UnarchiveManyRequest,
     ArchiveManyRequest,
     EditRuntimeRequest,
+    UpdateIterationRequest,
 )
 from apiserver.bll.event import EventBLL
 from apiserver.bll.model import ModelBLL
@@ -1606,3 +1607,24 @@ def delete_models(call: APICall, company_id: str, request: DeleteModelsRequest):
         **commands,
     )
     return {"updated": updated}
+
+
+@endpoint("tasks.update_iteration")
+def update_iteration(call: APICall, company_id: str, request: UpdateIterationRequest):
+    get_task_for_update(
+        company_id=company_id, task_id=request.task, force=True, identity=call.identity
+    )
+
+    if request.override_iteration:
+        iteration_param = "last_iteration"
+    else:
+        iteration_param = "last_iteration_max"
+
+    call.result.data = {
+        "updated": TaskBLL.update_statistics(
+            task_id=request.task,
+            company_id=company_id,
+            user_id=call.identity.user,
+            **{iteration_param: request.iteration},
+        )
+    }

@@ -1,3 +1,4 @@
+from apiserver.apierrors import errors
 from apiserver.apierrors.errors.bad_request import InvalidModelId, ValidationError, InvalidTaskId
 from apiserver.apierrors.errors.forbidden import NoWritePermission
 from apiserver.config_repo import config
@@ -8,9 +9,6 @@ log = config.logger(__file__)
 
 
 class TestTasksEdit(TestService):
-    def setUp(self, **kwargs):
-        super().setUp(version="2.12")
-
     def new_task(self, **kwargs):
         self.update_missing(
             kwargs, type="testing", name="test"
@@ -73,16 +71,25 @@ class TestTasksEdit(TestService):
         # on task reset output model deleted
         task = self.new_task()
         self.api.tasks.started(task=task)
-        model_id = self.api.models.update_for_task(task=task, uri="file:///b")["id"]
+        model_id = self.new_model(name="test task with model1", ready=False)
+        self.api.tasks.add_or_update_model(
+            task=task, name="output", type="output", model=model_id
+        )
         self.api.tasks.reset(task=task)
         with self.api.raises(InvalidModelId):
-            self.api.models.get_by_id(model=model_id)
+            res = self.api.models.get_by_id(model=model_id)
 
         # unless it is input of some task
         task = self.new_task()
+        model_id = self.new_model(name="test task with model2", ready=False)
         self.api.tasks.started(task=task)
-        model_id = self.api.models.update_for_task(task=task, uri="file:///b")["id"]
-        task_2 = self.new_task(execution=dict(model=model_id))
+        self.api.tasks.add_or_update_model(
+            task=task, name="output", type="output", model=model_id
+        )
+        task_2 = self.new_task()
+        self.api.tasks.add_or_update_model(
+            task=task_2, name="input", type="input", model=model_id
+        )
         self.api.tasks.reset(task=task)
         self.api.models.get_by_id(model=model_id)
 
@@ -126,6 +133,9 @@ class TestTasksEdit(TestService):
     def test_model_check_in_clone(self):
         model = self.new_model()
         task = self.new_task(execution=dict(model=model))
+        self.api.tasks.add_or_update_model(
+            task=task, name="input", type="input", model=model
+        )
 
         # task with deleted model still can be copied
         self.api.models.delete(model=model, force=True)
@@ -226,3 +236,48 @@ class TestTasksEdit(TestService):
         task = self.api.tasks.get_all_ex(id=task_id, projection=projection).tasks[0]
         self.assertEqual(task.status, "queued")
         self.assertEqual(task.execution.queue.id, queue_id)
+
+    def test_task_last_iteration_edit(self):
+        task_id = self.new_task()
+
+        # update iteration for the running task
+        self.api.tasks.started(task=task_id)
+        self.assertEqual(
+            self.api.tasks.get_by_id(task=task_id).task.last_iteration, 0
+        )
+        # cannot set negative value
+        with self.api.raises(errors.bad_request.ValidationError):
+            self.api.tasks.update_iteration(task=task_id, iteration=-10)
+
+        # set positive value
+        iteration = 10
+        res = self.api.tasks.update_iteration(task=task_id, iteration=iteration)
+        self.assertEqual(res["updated"], 1)
+        self.assertEqual(
+            self.api.tasks.get_by_id(task=task_id).task.last_iteration, iteration
+        )
+
+        # without override flag the max between 2 values is chosen
+        larger_iteration = 15
+        self.api.tasks.update_iteration(task=task_id, iteration=larger_iteration)
+        self.assertEqual(
+            self.api.tasks.get_by_id(task=task_id).task.last_iteration, larger_iteration
+        )
+        smaller_iteration = 5
+        self.api.tasks.update_iteration(task=task_id, iteration=smaller_iteration)
+        self.assertEqual(
+            self.api.tasks.get_by_id(task=task_id).task.last_iteration, larger_iteration
+        )
+
+        # with override flag the passed iteration is always set
+        smaller_iteration = 5
+        self.api.tasks.update_iteration(task=task_id, iteration=smaller_iteration, override_iteration=True)
+        self.assertEqual(
+            self.api.tasks.get_by_id(task=task_id).task.last_iteration, smaller_iteration
+        )
+
+        # finished task cannot be updated
+        self.api.tasks.stopped(task=task_id)
+        with self.api.raises(errors.bad_request.InvalidTaskStatus):
+            self.api.tasks.update_iteration(task=task_id, iteration=iteration)
+
