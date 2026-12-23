@@ -7,14 +7,6 @@ from typing import Optional, Sequence
 
 import attr
 from boltons.cacheutils import cachedproperty
-from clearml.backend_config.bucket_config import (
-    S3BucketConfigurations,
-    AzureContainerConfigurations,
-    GSBucketConfigurations,
-    AzureContainerConfig,
-    GSBucketConfig,
-    S3BucketConfig,
-)
 
 from apiserver.apierrors import errors
 from apiserver.apimodels.storage import SetSettingsRequest
@@ -27,6 +19,14 @@ from apiserver.database.model.storage_settings import (
     GoogleStorageSettings,
 )
 from apiserver.database.utils import id as db_id
+from apiserver.bucket_config import (
+    S3BucketConfigurations,
+    AzureContainerConfigurations,
+    GSBucketConfigurations,
+    AzureContainerConfig,
+    GSBucketConfig,
+    S3BucketConfig,
+)
 
 log = config.logger(__file__)
 
