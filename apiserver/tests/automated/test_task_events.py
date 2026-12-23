@@ -1,6 +1,8 @@
+import base64
 import json
 import operator
 import unittest
+import zlib
 from statistics import mean
 from typing import Sequence, Optional, Tuple
 
@@ -923,6 +925,18 @@ class TestTaskEvents(TestService):
         res = self.api.events.get_task_plots(task=task).plots
         self.assertEqual(len(res), 2)
         self.assertEqual(set(r.metric for r in res), {"test1", "test2"})
+
+    def test_client_plot_data_ignored(self):
+        task = self._temp_task()
+        injected_str = json.dumps({"data": ["injected"]})
+        injected_data = base64.b64encode(zlib.compress(injected_str.encode())).decode()
+        event = self._create_task_event(
+            "plot", task, 0, metric="injected", plot_data=injected_data
+        )
+        self.send_batch([event])
+        res = self.api.events.get_task_plots(task=task).plots
+        self.assertEqual(len(res), 1)
+        self.assertFalse(res[0].get("plot_str"))
 
     def send_batch(self, events):
         _, data = self.api.send_batch("events.add_batch", events)
