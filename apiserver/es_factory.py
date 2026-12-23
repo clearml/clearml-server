@@ -1,17 +1,35 @@
+import hashlib
 import logging
+import time
+import warnings
 from datetime import datetime
 from functools import lru_cache
 from os import getenv
 from typing import Tuple, Optional
 
 from boltons.iterutils import first
-from elasticsearch import Elasticsearch
+from elasticsearch import AuthorizationException, Elasticsearch, NotFoundError
+from elasticsearch.exceptions import ElasticsearchWarning
 
 from apiserver.config_repo import config
+from apiserver.redis_manager import redman
 
 log = config.logger(__file__)
 logging.getLogger('elasticsearch').setLevel(logging.WARNING)
 logging.getLogger('elastic_transport').setLevel(logging.WARNING)
+
+# Deleting old results from `.tasks` (see reap_completed_es_tasks) makes ES warn about
+# direct system index access on every call. Filtered once at import, since
+# catch_warnings is not thread safe on request paths, and on the exact sentence, so
+# other system indices or a changed wording (e.g. a refusal) still surface
+warnings.filterwarnings(
+    "ignore",
+    message=(
+        r"this request accesses system indices: \[\.tasks\], but in a future major"
+        r" version, direct access to system indices will be prevented by default$"
+    ),
+    category=ElasticsearchWarning,
+)
 
 OVERRIDE_HOST_ENV_KEY = (
     "CLEARML_ELASTIC_SERVICE_HOST",
@@ -49,6 +67,149 @@ if OVERRIDE_PASSWORD:
 _instances = {}
 
 
+# what the reap has already warned about in this process, so that a lasting
+# condition (a refused .tasks write, a self-disabling config) is logged once
+_reap_warned = set()
+
+
+def _reap_warn_once(key: str, msg: str):
+    if key in _reap_warned:
+        log.debug(msg)
+    else:
+        _reap_warned.add(key)
+        log.warning(msg)
+
+
+def reap_completed_es_tasks(es: Elasticsearch):
+    """
+    Remove the result documents that ES stores in .tasks for the server's own events
+    delete_by_query operations started with wait_for_completion=False (one per
+    background events deletion, see services.tasks.async_events_delete). ES never
+    removes them, so the index would grow without bound.
+
+    Removed are the completed results whose action is delete_by_query on an events-
+    index, that started over twice completed_tasks_retention_sec ago and ran for
+    less than the retention minus the reap interval. .tasks holds the start and the
+    runtime but no completion time; together the two bounds put the completion of
+    anything removed at least retention + interval in the past. If a clause stops
+    matching in some ES version nothing is removed, which fails safe.
+
+    At most completed_tasks_reap_batch documents per pass and at most one pass per
+    completed_tasks_reap_interval_sec per ES cluster across all apiserver processes
+    (held in redis). An existing backlog is drained at that rate: 1000 per 10 min,
+    about 144k a day at the defaults. The pass is waited for with a 10s timeout and
+    never raises.
+    """
+    interval = config.get("apiserver.elastic.completed_tasks_reap_interval_sec", 600)
+    # the fallback matches what apiserver.conf ships: reaping a result that something
+    # is still polling makes that poller fail, so a missing key must not shorten it
+    retention = config.get("apiserver.elastic.completed_tasks_retention_sec", 90000)
+    batch = config.get("apiserver.elastic.completed_tasks_reap_batch", 1000)
+    if interval <= 0 or retention <= 0 or batch <= 0:
+        return
+    if retention <= interval:
+        # the runtime bound below would be non-positive and nothing would ever match
+        _reap_warn_once(
+            "config",
+            "ES task cleanup disabled: apiserver.elastic.completed_tasks_retention_sec"
+            f" ({retention}) must be above completed_tasks_reap_interval_sec ({interval})",
+        )
+        return
+
+    # one key, one command, so this holds on a redis cluster too. Whoever sets it first
+    # does this pass and everyone else skips until it expires. Keyed by a hash of the
+    # cluster nodes, because .tasks is per cluster. A redis failure must not fail the
+    # operation we were called on behalf of, and skipping a pass costs nothing
+    try:
+        nodes = ",".join(
+            sorted(str(node.base_url) for node in es.transport.node_pool.all())
+        )
+        nodes_hash = hashlib.sha1(nodes.encode()).hexdigest()[:12]
+        if not redman.connection("apiserver").set(
+            f"es_completed_tasks_reaped:{nodes_hash}", 1, ex=interval, nx=True
+        ):
+            return
+    except Exception as ex:
+        log.warning(f"Failed taking the ES task cleanup guard: {ex}")
+        return
+
+    now = time.time()
+
+    try:
+        # same retry policy as by_query_client, and for the same reason: a retried
+        # delete_by_query is a second delete_by_query
+        res = es.options(
+            retry_on_timeout=False,
+            retry_on_status=(429, 503),
+            opaque_id="reap_completed_es_tasks",
+            # bounded because this runs inline on a request path, ahead of the operation
+            # it precedes. Giving up on a pass costs nothing, the next one is one
+            # interval away
+            request_timeout=10,
+        ).delete_by_query(
+            index=".tasks",
+            body={
+                "query": {
+                    "bool": {
+                        "must": [
+                            {"term": {"completed": True}},
+                            # only the server's own events deletions. The X-Opaque-Id
+                            # header cannot be queried (headers are not indexed), so
+                            # the action and the target index prefix are used instead.
+                            # The phrase is matched on analyzed tokens, so an unrelated
+                            # index whose name starts with "events" would match too
+                            {
+                                "term": {
+                                    "task.action": "indices:data/write/delete/byquery"
+                                }
+                            },
+                            {
+                                "match_phrase": {
+                                    "task.description": "delete-by-query [events-"
+                                }
+                            },
+                            {
+                                "range": {
+                                    "task.start_time_in_millis": {
+                                        "lt": int((now - 2 * retention) * 1000)
+                                    }
+                                }
+                            },
+                            {
+                                "range": {
+                                    "task.running_time_in_nanos": {
+                                        "lt": (retention - interval) * 1000000000
+                                    }
+                                }
+                            },
+                        ]
+                    }
+                }
+            },
+            max_docs=batch,
+            conflicts="proceed",
+            # the index is tiny per document and the batch is bounded, so this is waited
+            # for: doing it asynchronously would store a result document of its own
+            wait_for_completion=True,
+        )
+        if deleted := res.get("deleted", 0):
+            log.info(f"Removed {deleted} completed ES task documents")
+    except NotFoundError:
+        pass
+    except AuthorizationException as ex:
+        # e.g. ES 8 security, where even superuser cannot write to system indices.
+        # Lasting until the operator acts, so warned about once per process
+        _reap_warn_once(
+            "forbidden",
+            f"Not allowed to remove the completed ES task documents ({ex}): grant"
+            " delete on .tasks, or set"
+            " apiserver.elastic.completed_tasks_reap_interval_sec to 0",
+        )
+    except Exception as ex:
+        # never fail the operation we were called on behalf of
+        log.warning(f"Failed removing the completed ES task documents: {ex}")
+
+
 def by_query_client(es: Elasticsearch, opaque_id: str) -> Elasticsearch:
     """
     Per call view of the es client for a delete_by_query, without the retries that could
@@ -57,7 +218,12 @@ def by_query_client(es: Elasticsearch, opaque_id: str) -> Elasticsearch:
     connection error and 429/503 mean that ES did not run the request and are still
     retried. The shared client and its request timeout are not changed. The opaque id
     shows up as headers.X-Opaque-Id in GET _tasks?detailed
+
+    Also the moment to clear the stored results of the previous asynchronous events
+    deletions, see reap_completed_es_tasks: this is the chokepoint for the server's
+    by-query operations
     """
+    reap_completed_es_tasks(es)
     return es.options(
         retry_on_timeout=False,
         retry_on_status=(429, 503),
