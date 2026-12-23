@@ -38,6 +38,7 @@ from mypy_boto3_s3.service_resource import Bucket as AWSBucket
 
 from apiserver.bll.auth import AuthBLL
 from apiserver.bll.event import EventBLL
+from apiserver.bll.event.event_bll import max_entities_per_delete
 from apiserver.bll.event.event_common import EventsCutoff
 from apiserver.bll.storage import StorageBLL
 from apiserver.bll.task.task_cleanup import (
@@ -53,7 +54,12 @@ from apiserver.database.model.task_events_to_delete import (
     TaskEventsDeleteStatus,
 )
 from apiserver.database.model.url_to_delete import UrlToDelete, StorageType, DeletionStatus
-from apiserver.es_factory import get_es_task, get_es_task_progress
+from apiserver.database.utils import id as db_id
+from apiserver.es_factory import (
+    get_es_task,
+    get_es_task_progress,
+    reap_completed_es_tasks,
+)
 from apiserver.utilities.dicts import nested_get
 
 log = config.logger(f"JOB-{Path(__file__).name}")
@@ -63,6 +69,14 @@ retry_timeout = timedelta(seconds=conf.get("retry_timeout_sec", 60))
 processing_timeout = timedelta(seconds=conf.get("processing_timeout_sec", 3600))
 es_task_poll_interval = timedelta(seconds=conf.get("es_task_poll_interval_sec", 30))
 es_task_max_wait = timedelta(seconds=conf.get("es_task_max_wait_sec", 86400))
+# 0 or less falls back to the default, like max_entities_per_record: a ceiling of 0
+# would stop every deletion and a drain bound of 0 would never take a record
+max_deletions_in_flight = conf.get("max_deletions_in_flight", 5)
+if not max_deletions_in_flight or max_deletions_in_flight <= 0:
+    max_deletions_in_flight = 5
+max_records_per_drain = conf.get("max_records_per_drain", 100)
+if not max_records_per_drain or max_records_per_drain <= 0:
+    max_records_per_drain = 100
 max_failed_records = conf.get("max_failed_records", 100000) or 0
 max_failed_check_interval = timedelta(
     seconds=conf.get("max_failed_check_interval_sec", 600)
@@ -915,12 +929,17 @@ def retry_events_deletion(
 _es_task_forbidden_logged = False
 
 
-def poll_events_deletion(record: TaskEventsToDelete, now: datetime):
+def poll_events_deletion(
+    record: TaskEventsToDelete, now: datetime, finished_ids: Optional[list] = None
+):
     """
     Ask ES whether the deletion this record owns has finished. The record is released
     only once it has: the worker blocks on mongo state rather than on a connection, so
     the deletion can take as long as it takes without anything timing out and without
     anyone losing track of it.
+
+    The id of a record released here is added to 'finished_ids' when given, so that the
+    caller can give its place under the in flight ceiling to the next record.
     """
     global _es_task_forbidden_logged
 
@@ -955,6 +974,8 @@ def poll_events_deletion(record: TaskEventsToDelete, now: datetime):
                     f"the first poll without confirming that the deletion finished"
                 )
             record.delete()
+            if finished_ids is not None:
+                finished_ids.append(record.id)
             log.info(
                 f"Events deletion for entity_ids {record.entity_ids} released without "
                 f"confirming that it finished, ES tasks {record.es_task_ids}"
@@ -1145,23 +1166,106 @@ def poll_events_deletion(record: TaskEventsToDelete, now: datetime):
 
     # released only now, with the deletion confirmed finished by ES
     record.delete()
+    if finished_ids is not None:
+        finished_ids.append(record.id)
     log.info(f"Events deletion finished for entity_ids: {record.entity_ids}")
 
 
-def process_task_events_to_delete() -> bool:
+def events_deletions_in_flight_query() -> Q:
+    """
+    The records counted against the in flight ceiling, see
+    count_events_deletions_in_flight. One definition, so that the selection narrowed at
+    the ceiling and the count cannot drift apart
+    """
+    return Q(status__ne=TaskEventsDeleteStatus.failed) & Q(
+        es_task_started__exists=True
+    )
+
+
+def count_events_deletions_in_flight() -> int:
+    """
+    The deletions that ES is running for us right now: the records that hold ES tasks and
+    are still being watched.
+
+    The failed ones are deliberately left out. Nothing polls them any more, so counting
+    them would let a handful of give-ups - which keep their ids on purpose, so that an
+    operator can look them up - wedge the queue for good.
+
+    Asked about es_task_started rather than about the ids themselves: the two are written
+    and cleared together everywhere, and a scalar exists check is something an index can
+    serve, which "the list has a first element" is not. The sparse index on the field
+    holds only the records that are in flight, so this reads a handful of entries rather
+    than scanning the backlog
+    """
+    return TaskEventsToDelete.objects(events_deletions_in_flight_query()).count()
+
+
+def split_oversized_record(record: TaskEventsToDelete) -> TaskEventsToDelete:
+    """
+    A record is meant to hold at most max_entities_per_delete entities, so that it is
+    exactly one ES task and the in flight ceiling counts what it thinks it counts. A
+    record queued by a previous version holds a whole api call's worth instead, and
+    deleting it would hand ES one task per chunk while counting as a single deletion.
+    So it is split on the way in: this one keeps the first slice and the rest are queued
+    as records of their own.
+
+    The extra records are inserted before this one is shrunk, never the other way round:
+    a failure in between then duplicates a deletion, which delete_by_query does not mind,
+    rather than dropping the entities of the slices that were never queued.
+    """
+    kept, *rest = chunked_iter(record.entity_ids, max_entities_per_delete)
+    TaskEventsToDelete.objects.insert(
+        [
+            TaskEventsToDelete(
+                id=db_id(),
+                company=record.company,
+                user=record.user,
+                entity_ids=list(ids),
+                model=record.model,
+                # the time the events of the entities that still exist are deleted up to
+                created=record.created,
+                # the collection was over every entity of the original record, so the
+                # slices inherit it rather than scrolling for their own urls again
+                urls_scheduled=record.urls_scheduled,
+                retry_count=record.retry_count,
+            )
+            for ids in rest
+        ],
+        load_bulk=False,
+    )
+    log.info(
+        f"Split the {len(record.entity_ids)} entities of record {record.id} over "
+        f"{len(rest) + 1} records of at most {max_entities_per_delete}"
+    )
+    record.update(entity_ids=list(kept))
+    record.entity_ids = list(kept)
+    return record
+
+
+def process_task_events_to_delete(
+    in_flight: Optional[int] = None,
+    finished_ids: Optional[list] = None,
+    started_ids: Optional[list] = None,
+) -> bool:
     """
     Claim the next due TaskEventsToDelete record and move it one step: either start its
     events deletion in ES, or ask ES whether the deletion it already owns has finished.
     Returns True if a record was taken.
+
+    'in_flight' is how many deletions ES is already running for us. The drain counts it
+    once and passes it, so that taking each record does not repeat the count. Counted
+    here when not passed.
+
+    So that the caller can keep that count up to date, the id of a record whose deletion
+    this pass found finished is added to 'finished_ids', and the id of a record that this
+    pass started a deletion for to 'started_ids', when given
     """
     now = datetime.utcnow()
-    reclaim_abandoned_event_deletions(now)
+    if in_flight is None:
+        reclaim_abandoned_event_deletions(now)
+        in_flight = count_events_deletions_in_flight()
 
-    # claimed with one findAndModify, so that two workers cannot take the same record:
-    # the selection is deterministically ordered, so without the claim every instance
-    # would pick the same one and run the same two unbounded scrolls and the same
-    # delete_by_query over the same documents
-    record = TaskEventsToDelete.objects(
+    selection = (
         Q(status=TaskEventsDeleteStatus.created)
         & Q(retry_count__lt=max_retries)
         & (
@@ -1175,7 +1279,29 @@ def process_task_events_to_delete() -> bool:
             Q(es_task_checked__exists=False)
             | Q(es_task_checked__lt=now - es_task_poll_interval)
         )
-    ).order_by("retry_count").modify(
+    )
+
+    if in_flight >= max_deletions_in_flight:
+        # at the ceiling only the deletions that are already running are looked at. The
+        # limit is applied by narrowing what may be selected rather than by claiming a
+        # record and putting it back: a record that cannot start now keeps its retries,
+        # is not hidden behind a claim from the worker that could take it in a moment,
+        # and is picked up by a later pass with nothing to undo.
+        # Polling is never held back by the ceiling - it is one cheap tasks.get, and it
+        # is the only thing that makes the count go down.
+        # The count and the claim are two statements, and each drain counts once, so
+        # with several workers the ceiling can be exceeded by up to the ceiling per
+        # additional worker in the worst case. That is fine for a ceiling whose point is
+        # a predictable bound on the delete pressure rather than an exact number.
+        # The same field the count reads, so there is one invariant to keep rather than
+        # two, and the sparse index on it serves both
+        selection &= Q(es_task_started__exists=True)
+
+    # claimed with one findAndModify, so that two workers cannot take the same record:
+    # the selection is deterministically ordered, so without the claim every instance
+    # would pick the same one and run the same two unbounded scrolls and the same
+    # delete_by_query over the same documents
+    record = TaskEventsToDelete.objects(selection).order_by("retry_count").modify(
         new=True,
         status=TaskEventsDeleteStatus.processing,
         processing_since=now,
@@ -1184,19 +1310,22 @@ def process_task_events_to_delete() -> bool:
     if not record:
         return False
 
+    started = False
     try:
         if record.es_task_ids:
             log.debug(
                 f"Asking ES about the events deletion of entity_ids "
                 f"{record.entity_ids}, ES tasks {record.es_task_ids}"
             )
-            poll_events_deletion(record, now)
+            poll_events_deletion(record, now, finished_ids=finished_ids)
         else:
+            if len(record.entity_ids) > max_entities_per_delete:
+                record = split_oversized_record(record)
             log.info(
                 f"Processing event cleanup for company: {record.company}, "
                 f"entity_ids: {record.entity_ids}, model: {record.model}"
             )
-            start_events_deletion(record)
+            started = start_events_deletion(record)
     except Exception as ex:
         # one update, not two: a crash between them would leave a record with
         # retry_count at the limit and the status still created, which the selection
@@ -1227,8 +1356,89 @@ def process_task_events_to_delete() -> bool:
                 f"Failed to process event cleanup for entity_ids "
                 f"{record.entity_ids}: {ex}"
             )
+        # a start can fail after ES has already taken part of the deletion, and those ids
+        # are made durable before the failure propagates. Counted as a start either way:
+        # holding a place that turns out to be free costs one pass, exceeding the ceiling
+        # costs the cluster. A failed poll started nothing. The ids read at the claim,
+        # so a start that saved some before failing is still a start here
+        started = not record.es_task_ids
 
+    if started and started_ids is not None:
+        started_ids.append(record.id)
     return True
+
+
+def drain_task_events_to_delete() -> int:
+    """
+    Move every record that is due one step, instead of one record per loop iteration.
+    Returns the number of records that were taken.
+
+    A record is one chunk of a deletion rather than a whole call's worth of entities, so
+    a single project purge queues many of them: at one record per iteration, with the
+    url phase and its sleep in between, the queue would drain slower than it fills.
+
+    This cannot spin, because every outcome of a pass makes the record it touched
+    unselectable for a while: starting a deletion and polling one both stamp
+    es_task_checked, which the selection requires to be older than
+    es_task_poll_interval_sec; a failure stamps last_failure_time, which it requires
+    to be older than retry_timeout_sec; a finished deletion takes its record with it;
+    and a record that may not start yet is not selected at all. So the drain touches
+    each record at most once and then finds nothing.
+
+    The bound is for the records that finish in one pass (no events index, nothing to
+    delete): they never hold a place under the in flight ceiling, so it does not pace
+    them. Without it the url deletion phase would wait for all of those
+    """
+    reclaim_abandoned_event_deletions(datetime.utcnow())
+
+    # counted once for the whole drain rather than once per record: the sparse index
+    # makes the count cheap, not free. The starts are added as they happen, and the count
+    # is taken again when a poll of this drain finds a deletion finished, so that its
+    # place goes to the next record of the same drain. Counted rather than subtracted:
+    # the finished deletion may have been started by another worker after the count, and
+    # taking it off would put the count below the truth
+    in_flight = count_events_deletions_in_flight()
+
+    processed = 0
+    finished_ids = []
+    started_ids = []
+    while processed < max_records_per_drain:
+        if not process_task_events_to_delete(
+            in_flight, finished_ids=finished_ids, started_ids=started_ids
+        ):
+            break
+        if finished_ids:
+            in_flight = count_events_deletions_in_flight()
+            finished_ids.clear()
+        elif started_ids:
+            in_flight += len(started_ids)
+        started_ids.clear()
+        processed += 1
+
+    return processed
+
+
+# the reap takes a guard that opens once per completed_tasks_reap_interval_sec for the
+# whole deployment, while this loop spins every few seconds. Attempted on an interval of
+# its own rather than on every pass: a redis that cannot be reached is then reported once
+# a minute instead of once a pass, and the guard is not asked for pointlessly in between
+es_tasks_reap_attempt_interval = timedelta(seconds=60)
+_es_tasks_reaped = None
+
+
+def reap_es_tasks_if_due():
+    """
+    Clear the stored results of the finished ES by-query operations, so that the request
+    path does not have to. The reap has its own deployment wide interval and does nothing
+    until it is due, this only keeps the loop from asking on every pass
+    """
+    global _es_tasks_reaped
+    now = datetime.utcnow()
+    if _es_tasks_reaped and now - _es_tasks_reaped < es_tasks_reap_attempt_interval:
+        return
+
+    _es_tasks_reaped = now
+    reap_completed_es_tasks(event_bll.es)
 
 
 def run_delete_loop(fileserver_host: str):
@@ -1241,6 +1451,11 @@ def run_delete_loop(fileserver_host: str):
         StorageType.gs: GoogleCloudStorage,
     }
     while True:
+        # here rather than on a request path: this loop takes the reap window ahead of
+        # any apiserver, which then finds the guard closed and returns. The call in
+        # by_query_client stays as the fallback for a deployment not running this service
+        reap_es_tasks_if_due()
+
         housekeep_failed_records(
             TaskEventsToDelete,
             pending_statuses=[TaskEventsDeleteStatus.created, None],
@@ -1255,7 +1470,7 @@ def run_delete_loop(fileserver_host: str):
         )
 
         # Phase 1: Process pending event collection and deletion
-        process_task_events_to_delete()
+        processed_records = drain_task_events_to_delete()
 
         # Phase 2: Process pending URL deletions from storage
         now = datetime.utcnow()
@@ -1274,7 +1489,12 @@ def run_delete_loop(fileserver_host: str):
             urls_query & Q(storage_type__in=list(storage_helpers))
         ).order_by("retry_count").limit(1).first()
         if not url_to_delete:
-            sleep(10)
+            # the sleep is for an idle service. As long as either phase found something
+            # to do the next pass starts at once: the events phase stops at its bound
+            # with the queue still full, and the records it just handled are held back by
+            # their own poll interval rather than by this
+            if not processed_records:
+                sleep(10)
             continue
 
         company = url_to_delete.company

@@ -11,7 +11,7 @@ from pymongo.errors import DuplicateKeyError
 
 from apiserver.apierrors import errors
 from apiserver.bll.event import EventBLL
-from apiserver.bll.event.event_bll import PlotFields
+from apiserver.bll.event.event_bll import PlotFields, max_entities_per_delete
 from apiserver.bll.event.event_common import EventsCutoff
 from apiserver.bll.task.utils import deleted_prefix
 from apiserver.config_repo import config
@@ -284,17 +284,57 @@ def schedule_task_events_for_delete(
     expensive ES scroll) and schedules them for downstream file
     deletion. Callers that don't want external artifacts deleted should
     use the sync path with `collect_urls=False` instead.
+
+    The entities are split over several records of
+    max_entities_per_delete, the same constant that bounds one
+    delete_by_query, so that a record is exactly one ES task. That is
+    what lets the service hold the number of deletions it runs at once
+    to its ceiling: one record for the whole call would instead put
+    every chunk of a large purge in flight in a single pass, each one
+    throttled but all of them at once.
     """
     if not entity_ids:
         return
-    TaskEventsToDelete(
-        id=db_id(),
-        company=company,
-        user=user,
-        entity_ids=list(entity_ids),
-        model=model,
-        created=datetime.utcnow(),
-    ).save()
+
+    now = datetime.utcnow()
+    records = [
+        TaskEventsToDelete(
+            id=db_id(),
+            company=company,
+            user=user,
+            entity_ids=list(ids),
+            model=model,
+            created=now,
+        )
+        for ids in chunked_iter(entity_ids, max_entities_per_delete)
+    ]
+    try:
+        TaskEventsToDelete.objects.insert(records, load_bulk=False)
+    except Exception:
+        # the insert is ordered, so a failure part way through leaves the later slices
+        # out - and the entities are already gone from mongo by the time this runs, so
+        # those events are left in ES with nothing that will ever come back for them.
+        # The error goes to the caller as before, this only makes the loss nameable
+        try:
+            queued = set(
+                TaskEventsToDelete.objects(id__in=[r.id for r in records]).scalar("id")
+            )
+            lost = list(
+                chain.from_iterable(
+                    r.entity_ids for r in records if r.id not in queued
+                )
+            )
+            reason = "not queued"
+        except Exception as ex:
+            # the lookup failed too, so any of them may be missing
+            lost = list(entity_ids)
+            reason = f"possibly not queued, the check failed: {ex}"
+        log.error(
+            f"Failed scheduling the events deletion of {len(lost)} entities "
+            f"({reason}): {lost[:20]}{' ...' if len(lost) > 20 else ''}"
+        )
+        # the error of the insert, not of the lookup
+        raise
 
 
 def delete_task_events_and_collect_urls(
