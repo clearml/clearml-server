@@ -1,7 +1,7 @@
 import base64
 import zlib
 from enum import Enum
-from typing import Union, Sequence, Mapping, Tuple
+from typing import Union, Sequence, Mapping, Tuple, Optional
 
 from boltons.typeutils import classproperty
 from elasticsearch import Elasticsearch
@@ -9,6 +9,7 @@ from elasticsearch import Elasticsearch
 from apiserver.config_repo import config
 from apiserver.database.errors import translate_errors_context
 from apiserver.database.model.task.task import Task
+from apiserver.es_factory import by_query_client
 from apiserver.utilities.dicts import nested_get
 
 
@@ -80,10 +81,27 @@ def search_company_events(
     return es.search(index=es_index, body=body, **kwargs)
 
 
+def get_events_delete_scroll_keep_alive() -> Optional[str]:
+    """
+    How long elastic holds the scroll of an events deletion between two batches. Read
+    per call so that it can be changed without a restart. 0 or less leaves the elastic
+    default of 5m
+    """
+    seconds = config.get("services.events.delete_scroll_keep_alive_sec", 1800)
+    return f"{seconds}s" if seconds and seconds > 0 else None
+
+
 def delete_company_events(
     es: Elasticsearch, company_id: str, event_type: EventType, body: dict, **kwargs
 ) -> dict:
     es_index = get_index_name(company_id, event_type.value)
+    es = by_query_client(
+        es, opaque_id=f"delete_company_events:{company_id}:{event_type.value}"
+    )
+    # a throttled deletion can outlast the default 5m scroll, which ends it part way
+    # through with a search context error and leaves the rest of the events behind
+    if keep_alive := get_events_delete_scroll_keep_alive():
+        kwargs.setdefault("scroll", keep_alive)
     return es.delete_by_query(index=es_index, body=body, conflicts="proceed", **kwargs)
 
 

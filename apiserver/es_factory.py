@@ -49,6 +49,22 @@ if OVERRIDE_PASSWORD:
 _instances = {}
 
 
+def by_query_client(es: Elasticsearch, opaque_id: str) -> Elasticsearch:
+    """
+    Per call view of the es client for a delete_by_query, without the retries that could
+    run the operation twice. The ES task keeps running after a client timeout, and a 502
+    or 504 may come from a proxy while ES keeps deleting, so neither is retried. A
+    connection error and 429/503 mean that ES did not run the request and are still
+    retried. The shared client and its request timeout are not changed. The opaque id
+    shows up as headers.X-Opaque-Id in GET _tasks?detailed
+    """
+    return es.options(
+        retry_on_timeout=False,
+        retry_on_status=(429, 503),
+        opaque_id=opaque_id,
+    )
+
+
 class MissingClusterConfiguration(Exception):
     """
     Exception when cluster configuration is not found in config files

@@ -403,13 +403,95 @@ class TestTaskEvents(TestService):
         res = self.api.events.get_task_log(task=task, metrics=[{"metric": metric}])
         self.assertEqual(res.total, 2)
 
-        # test clear
-        self.api.events.clear_task_log(task=task, exclude_metrics=[metric])
+        # test clear. The deleted amount is exact and the events are gone on return,
+        # which means that a small deletion was waited for and not scheduled
+        res = self.api.events.clear_task_log(task=task, exclude_metrics=[metric])
+        self.assertEqual(res.deleted, 10)
         res = self.api.events.get_task_log(task=task)
         self.assertEqual(res.total, 2)
-        self.api.events.clear_task_log(task=task)
+        res = self.api.events.clear_task_log(task=task)
+        self.assertEqual(res.deleted, 2)
         res = self.api.events.get_task_log(task=task)
         self.assertEqual(res.total, 0)
+
+    def test_clear_task_log_threshold_sec(self):
+        task = self._temp_task()
+        timestamp = es_factory.get_timestamp_millis()
+        old_events = [
+            self._create_task_event(
+                "log",
+                task=task,
+                iteration=iter_,
+                timestamp=timestamp - 100_000 + iter_ * 1000,
+                msg=f"This is an old log message from test task iter {iter_}",
+            )
+            for iter_ in range(4)
+        ]
+        new_events = [
+            self._create_task_event(
+                "log",
+                task=task,
+                iteration=iter_,
+                timestamp=timestamp + iter_ * 1000,
+                msg=f"This is a new log message from test task iter {iter_}",
+            )
+            for iter_ in range(3)
+        ]
+        self.send_batch(old_events + new_events)
+
+        # only the old events are deleted, and the reported amount matches. The deletion
+        # decides whether to wait or to schedule from a count of the same query, so a
+        # divergence between the two would show up here
+        res = self.api.events.clear_task_log(task=task, threshold_sec=60)
+        self.assertEqual(res.deleted, 4)
+        res = self.api.events.get_task_log(task=task)
+        self.assertEqual(res.total, 3)
+
+    def test_delete_for_task_and_model(self):
+        # small deletions are waited for: the exact amount is reported and the events
+        # are gone on return
+        task = self._temp_task()
+        log_events = [
+            self._create_task_event(
+                "log", task=task, iteration=iter_, msg=f"Log message {iter_}"
+            )
+            for iter_ in range(3)
+        ]
+        scalar_events = [
+            {
+                **self._create_task_event("training_stats_scalar", task, iter_),
+                "metric": "Metric",
+                "variant": "Variant",
+                "value": iter_,
+            }
+            for iter_ in range(4)
+        ]
+        self.send_batch(log_events + scalar_events)
+        res = self.api.events.delete_for_task(task=task)
+        self.assertEqual(res.deleted, 7)
+        res = self.api.events.get_task_log(task=task)
+        self.assertEqual(res.total, 0)
+        data = self.api.events.scalar_metrics_iter_histogram(task=task)
+        self.assertEqual(list(data), [])
+
+        model = self._temp_model(ready=False)
+        model_events = [
+            {
+                **self._create_task_event("training_stats_scalar", model, iter_),
+                "metric": "Metric",
+                "variant": "Variant",
+                "value": iter_,
+                "model_event": True,
+            }
+            for iter_ in range(5)
+        ]
+        self.send_batch(model_events)
+        res = self.api.events.delete_for_model(model=model)
+        self.assertEqual(res.deleted, 5)
+        data = self.api.events.scalar_metrics_iter_histogram(
+            task=model, model_events=True
+        )
+        self.assertEqual(list(data), [])
 
     def _assert_log_events(
         self,
