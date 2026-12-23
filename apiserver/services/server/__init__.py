@@ -1,4 +1,3 @@
-import re
 from datetime import datetime
 
 from pyhocon.config_tree import ConfigTree, NoneValue
@@ -17,6 +16,11 @@ from apiserver.database.model import Company
 from apiserver.database.model.company import ReportStatsOption
 from apiserver.database.model.settings import Settings, SettingKeys
 from apiserver.service_repo import ServiceRepo, APICall, endpoint
+from apiserver.utilities.redact import (
+    REDACTED as _REDACTED,
+    is_secret_name,
+    redact_url_secrets,
+)
 
 
 @endpoint("server.get_stats")
@@ -28,69 +32,7 @@ def get_stats(call: APICall):
 
 # Besides the secure section, which is never returned, server.config redacts on a
 # best effort basis by name: the values of settings and of url query / fragment
-# parameters named like a secret, and the user info of urls
-_REDACTED = "<redacted>"
-# a name is secret if its last word is one of these...
-_secret_last_words = {
-    "key",
-    "keys",
-    "token",
-    "tokens",
-    "secret",
-    "secrets",
-    "password",
-    "passwords",
-    "passwd",
-    "pass",
-    "pwd",
-    "pw",
-    "passphrase",
-    "passphrases",
-    "auth",
-    "authorization",
-    "credentials",
-    "creds",
-    "cred",
-    "dsn",
-    "signature",
-    "sig",
-    "apikey",
-    "jwt",
-    "bearer",
-}
-# ...or if it contains one of these, with the separators removed
-_secret_parts = (
-    "password",
-    "passwd",
-    "passphrase",
-    "secret",
-    "credential",
-    "privatekey",
-    "connectionstring",
-    "apikey",
-    "accesstoken",
-    "authmechanismproperties",
-)
-# the words of snake_case, kebab-case and camelCase names (APIKey: API, Key)
-_word_pattern = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|\d+")
-# not crossing the path, the query or the fragment, so "?email=a@b.com" keeps the
-# host, up to the last "@" before them, so an "@" inside the password is covered
-_url_user_info_pattern = re.compile(r"(://)[^/?#\s]*@")
-# also at the start of the value, as in "AccountKey=...;AccountName=..." strings
-_url_param_pattern = re.compile(r"(^|[?&;#])([^=?&;#\s]+)=([^&;#\s]+)")
-
-
-def _is_secret_name(name: str) -> bool:
-    words = _word_pattern.findall(name)
-    if words and words[-1].lower() in _secret_last_words:
-        return True
-    joined = re.sub(r"[^a-z0-9]", "", name.lower())
-    return any(part in joined for part in _secret_parts)
-
-
-def _redact_url_param(match: re.Match) -> str:
-    sep, name, value = match.groups()
-    return f"{sep}{name}={_REDACTED if _is_secret_name(name) else value}"
+# parameters named like a secret, and the user info of urls (apiserver.utilities.redact)
 
 
 def _redact(value, key: str = ""):
@@ -101,11 +43,10 @@ def _redact(value, key: str = ""):
         return [_redact(v, key) for v in value]
     if value is None or isinstance(value, bool) or value == "":
         return value
-    if _is_secret_name(key):
+    if is_secret_name(key):
         return _REDACTED
     if isinstance(value, str):
-        value = _url_user_info_pattern.sub(rf"\1{_REDACTED}@", value)
-        return _url_param_pattern.sub(_redact_url_param, value)
+        return redact_url_secrets(value)
     return value
 
 

@@ -14,6 +14,7 @@ from elasticsearch.exceptions import ElasticsearchWarning, GeneralAvailabilityWa
 from apiserver.config_repo import config
 from apiserver.redis_manager import redman
 from apiserver.utilities.dicts import nested_get
+from apiserver.utilities.redact import redacted_for_log
 
 log = config.logger(__file__)
 logging.getLogger('elasticsearch').setLevel(logging.WARNING)
@@ -50,7 +51,7 @@ OVERRIDE_PASSWORD_ENV_KEY = ("CLEARML_ELASTIC_SERVICE_PASSWORD",)
 
 OVERRIDE_HOST = first(filter(None, map(getenv, OVERRIDE_HOST_ENV_KEY)))
 if OVERRIDE_HOST:
-    log.info(f"Using override elastic host {OVERRIDE_HOST}")
+    log.info(f"Using override elastic host {redacted_for_log(OVERRIDE_HOST)}")
 
 OVERRIDE_PORT = first(filter(None, map(getenv, OVERRIDE_PORT_ENV_KEY)))
 if OVERRIDE_PORT:

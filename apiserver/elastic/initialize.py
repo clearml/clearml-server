@@ -7,6 +7,7 @@ from elasticsearch import Elasticsearch, exceptions
 
 from apiserver.es_factory import es_factory
 from apiserver.config_repo import config
+from apiserver.utilities.redact import redacted_for_log
 from apiserver.elastic.apply_mappings import apply_mappings_to_cluster
 
 log = config.logger(__file__)
@@ -122,7 +123,7 @@ def init_es_data():
         if not hosts_config:
             raise MissingElasticConfiguration(f"for cluster '{name}'")
 
-        log.info(f"Applying mappings to ES host: {hosts_config}")
+        log.info(f"Applying mappings to ES host: {redacted_for_log(hosts_config)}")
         args = cluster_conf.get("args", {})
         http_auth = es_factory.get_credentials(name)
 

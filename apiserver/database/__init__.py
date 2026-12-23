@@ -9,6 +9,7 @@ from mongoengine import register_connection
 from mongoengine.connection import get_connection, disconnect
 
 from apiserver.config_repo import config
+from apiserver.utilities.redact import redacted_for_log
 from .defs import Database
 from .utils import get_items
 
@@ -62,7 +63,10 @@ class DatabaseFactory:
         override_query = getenv(OVERRIDE_QUERY_ENV_KEY)
 
         if override_connection_string:
-            log.info(f"Using override mongodb connection string template {override_connection_string}")
+            log.info(
+                "Using override mongodb connection string template "
+                f"{redacted_for_log(override_connection_string)}"
+            )
         else:
             if override_hostname:
                 log.info(f"Using override mongodb host {override_hostname}")
@@ -73,7 +77,9 @@ class DatabaseFactory:
             if override_password:
                 log.info("Using override mongodb password ******")
             if override_query:
-                log.info(f"Using override mongodb query {override_query}")
+                log.info(
+                    f"Using override mongodb query {redacted_for_log(override_query)}"
+                )
 
         for key, alias in get_items(Database).items():
             if key not in db_entries:
@@ -87,7 +93,10 @@ class DatabaseFactory:
 
             if override_connection_string:
                 con_str = override_connection_string
-                log.info(f"Using override mongodb connection string for {alias}: {con_str}")
+                log.info(
+                    f"Using override mongodb connection string for {alias}: "
+                    f"{redacted_for_log(con_str)}"
+                )
                 entry.host = con_str
             else:
                 if override_hostname:
@@ -103,8 +112,11 @@ class DatabaseFactory:
 
             try:
                 entry.validate()
+                # the host may carry the credentials: the password override is
+                # set into it above, and a configured host may hold them too
                 log.info(
-                    "Registering connection to %(alias)s (%(host)s)" % entry.to_struct()
+                    f"Registering connection to {entry.alias} "
+                    f"({redacted_for_log(entry.host)})"
                 )
                 register_connection(**entry.to_struct())
 
