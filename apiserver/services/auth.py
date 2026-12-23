@@ -24,7 +24,11 @@ from apiserver.database.errors import translate_errors_context
 from apiserver.database.model.auth import User, Role
 from apiserver.service_repo import APICall, endpoint
 from apiserver.service_repo.auth import Token
-from apiserver.service_repo.auth.auth import is_token_revoked, revoke_auth_token
+from apiserver.service_repo.auth.auth import (
+    is_guest_access_disabled,
+    is_token_revoked,
+    revoke_auth_token,
+)
 from apiserver.service_repo.auth.fixed_user import FixedUser
 
 log = config.logger(__file__)
@@ -87,6 +91,12 @@ def validate_token_endpoint(call: APICall, _, __):
     try:
         # if invalid, decoding will fail
         token = Token.from_encoded_token(call.data_model.token)
+        if is_guest_access_disabled(token.identity):
+            call.result.data_model = ValidateResponse(
+                valid=False, msg="guest access disabled"
+            )
+            return
+
         call.result.data_model = ValidateResponse(
             valid=not is_token_revoked(token),
             user=token.identity.user,
