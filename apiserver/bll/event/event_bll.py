@@ -533,7 +533,7 @@ class EventBLL(object):
         id_values = (
             str(event[field]) for field in self.event_id_fields if field in event
         )
-        return hashlib.md5("-".join(id_values).encode()).hexdigest()
+        return hashlib.md5("-".join(id_values).encode(), usedforsecurity=False).hexdigest()
 
     def scroll_task_events(
         self,

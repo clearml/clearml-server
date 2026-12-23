@@ -26,7 +26,7 @@ class FixedUser:
     is_guest: bool = False
 
     def __attrs_post_init__(self):
-        self.id = hashlib.md5(f"{self.company}:{self.username}".encode()).hexdigest()
+        self.id = hashlib.md5(f"{self.company}:{self.username}".encode(), usedforsecurity=False).hexdigest()
         self.email = f"{self.id}@example.com"
         self.role = Role.guest if self.is_guest else Role.user
 
