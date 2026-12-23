@@ -33,11 +33,24 @@ class Model(AttributedDocument):
         "db_alias": Database.backend,
         "strict": strict,
         "indexes": [
-            "parent",
             "project",
             "task",
-            "last_update",
-            ("company", "last_update"),
+            # metadata and last_metrics sorts and filters run with the numeric
+            # collation, which only a collated index can serve. This one bounds them
+            # by the company and project, and gives the default sort of the model
+            # lists. Named, since the plain index has the same keys
+            {
+                "name": "company_1_project_1_created_-1__id_1_numeric",
+                "fields": ["company", "project", "-created", "id"],
+                "collation": AttributedDocument._numeric_locale,
+            },
+            # The default sorts of the model lists. get_many appends the id to
+            # any ordering, so only an index that ends with the id can return
+            # the models in that order without sorting all the matching ones
+            ("company", "-created", "id"),
+            ("company", "project", "-created", "id"),
+            ("company", "-last_update", "id"),
+            ("company", "project", "-last_update", "id"),
             ("company", "name"),
             ("company", "uri"),
             # distinct queries support

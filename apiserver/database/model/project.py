@@ -24,6 +24,11 @@ class Project(AttributedDocument):
             ("company", "name"),
             ("company", "basename"),
             ("company", "parent", "system_tags", "featured", "last_update"),
+            # The default sort of the project lists (featured, -last_update).
+            # get_many appends the id to any ordering, so the index has to end
+            # with it. The parent variant serves the shallow project pages
+            ("company", "featured", "-last_update", "id"),
+            ("company", "parent", "featured", "-last_update", "id"),
             {
                 "name": "%s.project.main_text_index" % Database.backend,
                 "fields": ["$name", "$id", "$description"],
