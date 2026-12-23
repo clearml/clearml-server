@@ -156,6 +156,7 @@ class TaskType(object):
     optimizer = "optimizer"
     service = "service"
     qc = "qc"
+    agent = "agent"
     custom = "custom"
 
 

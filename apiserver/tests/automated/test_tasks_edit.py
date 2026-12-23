@@ -46,6 +46,20 @@ class TestTasksEdit(TestService):
             res = self.api.tasks.get_types(projects=[p])
             self.assertEqual([t], res["types"])
 
+    def test_agent_task_type(self):
+        project = self.create_temp("projects", name="Test agent tasks", description="test")
+        task = self.new_task(project=project, type="agent")
+
+        fetched = self.api.tasks.get_by_id(task=task).task
+        self.assertEqual(fetched.type, "agent")
+
+        res = self.api.tasks.get_types(projects=[project])
+        self.assertEqual(["agent"], res["types"])
+
+        cloned = self._clone_task(task=task, new_task_name="agent clone")
+        cloned_task = self.api.tasks.get_by_id(task=cloned).task
+        self.assertEqual(cloned_task.type, "agent")
+
     def test_edit_model_ready(self):
         task = self.new_task()
         model = self.new_model()
