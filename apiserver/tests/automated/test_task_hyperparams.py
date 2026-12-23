@@ -3,7 +3,7 @@ from typing import Sequence, List, Tuple
 
 from boltons import iterutils
 
-from apiserver.apierrors.errors.bad_request import InvalidTaskStatus
+from apiserver.apierrors.errors.bad_request import InvalidTaskId, InvalidTaskStatus
 from apiserver.tests.api_client import APIClient
 from apiserver.tests.automated import TestService
 
@@ -297,6 +297,33 @@ class TestTasksHyperparams(TestService):
             order_by=["-hyperparams.sec%2Etion1"],
         ).tasks[0]
         self.assertEqual(new_params_dict2, res.hyperparams)
+
+    def test_hyperparams_many_tasks(self):
+        # more tasks than the default page size of the task lookup
+        project = self.create_temp(
+            "projects",
+            # projects.delete takes delete_contents from 2.13 on
+            client=APIClient(base_url="http://localhost:8008/v2.13"),
+            name="Test hyperparams many tasks",
+            description="test",
+            delete_params=dict(force=True, delete_contents=True),
+        )
+        params = {"Args": {"lr": dict(section="Args", name="lr", value="0.1")}}
+        tasks = [
+            self.api.tasks.create(
+                name=f"test hyperparams {i}",
+                type="testing",
+                project=project,
+                hyperparams=params,
+            ).id
+            for i in range(501)
+        ]
+
+        res = self.api.tasks.get_hyper_params(tasks=tasks).params
+        self.assertEqual(set(tasks), {p.task for p in res})
+
+        with self.api.raises(InvalidTaskId):
+            self.api.tasks.get_hyper_params(tasks=[*tasks, "not_existing_task"])
 
     def test_numeric_ordering(self):
         params = [

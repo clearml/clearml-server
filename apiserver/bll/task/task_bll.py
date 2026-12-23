@@ -142,11 +142,17 @@ class TaskBLL:
                 # is an internal call and specific fields were requested.
                 q = q.all_fields().only(*only)
 
-            if q.count() != len(ids):
-                raise errors.bad_request.InvalidTaskId(ids=task_ids)
+            if not return_tasks:
+                if q.count() != len(ids):
+                    raise errors.bad_request.InvalidTaskId(ids=task_ids)
+                return None
 
-            if return_tasks:
-                return list(q)
+            # get_many pages the results to max_page_size, so lift the limit to
+            # the number of requested ids (an id matches at most one task)
+            tasks = list(q.limit(len(ids)))
+            if len(tasks) != len(ids):
+                raise errors.bad_request.InvalidTaskId(ids=task_ids)
+            return tasks
 
     @staticmethod
     def create(company: str, user: str, fields: dict):
