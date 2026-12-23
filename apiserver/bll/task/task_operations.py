@@ -1,6 +1,8 @@
 from datetime import datetime
 from typing import Callable, Any, Tuple, Union, Sequence
 
+import attr
+
 from apiserver.apierrors import errors, APIError
 from apiserver.bll.queue import QueueBLL
 from apiserver.bll.task import (
@@ -381,7 +383,9 @@ def delete_task(
             cleanup_res += delete_task_core(step, True)
             task_ids.append(step.id)
 
-    cleanup_res = delete_task_core(task, force)
+    cleanup_res += delete_task_core(task, force)
+    # the steps' ids, for the service layer to delete their events too
+    cleanup_res = attr.evolve(cleanup_res, deleted_task_ids=set(task_ids[1:]))
     if move_to_trash:
         move_tasks_to_trash(task_ids)
 

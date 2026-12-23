@@ -56,9 +56,12 @@ class CleanupResult:
     deleted_models: int
     deleted_model_ids: Set[str]
     urls: TaskUrls = None
+    # The pipeline steps deleted along with the task. Their urls and model ids
+    # are merged into this result; the ids are needed to delete their events
+    deleted_task_ids: Set[str] = attr.Factory(set)
 
     def to_res_dict(self, return_file_urls: bool) -> dict:
-        remove_fields = ["deleted_model_ids"]
+        remove_fields = ["deleted_model_ids", "deleted_task_ids"]
         if not return_file_urls:
             remove_fields.append("urls")
 
@@ -81,6 +84,7 @@ class CleanupResult:
             deleted_models=self.deleted_models + other.deleted_models,
             urls=self.urls + other.urls if self.urls else other.urls,
             deleted_model_ids=self.deleted_model_ids | other.deleted_model_ids,
+            deleted_task_ids=self.deleted_task_ids | other.deleted_task_ids,
         )
 
     @staticmethod

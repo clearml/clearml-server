@@ -1,4 +1,4 @@
-from typing import Tuple
+from typing import Sequence, Tuple
 from uuid import uuid4
 
 from apiserver.apierrors import errors
@@ -20,16 +20,7 @@ class TestPipelines(TestService):
     def test_controller_operations(self):
         task_name = "pipelines test"
         project, task = self._temp_project_and_task(name=task_name)
-        steps = [
-            self.api.tasks.create(
-                name=f"Pipeline step {i}",
-                project=project,
-                type="training",
-                system_tags=["pipeline"],
-                parent=task,
-            ).id
-            for i in range(2)
-        ]
+        steps = self._create_steps(project=project, controller=task)
         ids = [task, *steps]
         res = self.api.tasks.get_all_ex(id=ids, search_hidden=True)
         self.assertEqual(len(res.tasks), len(ids))
@@ -55,8 +46,26 @@ class TestPipelines(TestService):
         )
         self.assertEqual(len(res.tasks), len(ids))
 
-        # delete
+        # delete, the steps with their events
+        self._send_events(ids)
         self.api.tasks.delete(task=task, force=True, include_pipeline_steps=True)
+        res = self.api.tasks.get_all_ex(id=ids, search_hidden=True)
+        self.assertEqual(len(res.tasks), 0)
+
+        # delete_many
+        task = self.api.tasks.create(
+            name=task_name, type="controller", project=project, system_tags=["pipeline"]
+        ).id
+        steps = self._create_steps(project=project, controller=task)
+        ids = [task, *steps]
+        self._send_events(ids)
+        res = self.api.tasks.delete_many(
+            ids=[task],
+            force=True,
+            include_pipeline_steps=True,
+            delete_external_artifacts=False,
+        )
+        self.assertEqual([r.id for r in res.succeeded], [task])
         res = self.api.tasks.get_all_ex(id=ids, search_hidden=True)
         self.assertEqual(len(res.tasks), 0)
 
@@ -73,6 +82,12 @@ class TestPipelines(TestService):
         ]
         tasks = self.api.tasks.get_all_ex(project=project).tasks
         self.assertEqual({task, *pipeline_tasks}, {t.id for t in tasks})
+        steps = [
+            step
+            for run in pipeline_tasks
+            for step in self._create_steps(project=project, controller=run)
+        ]
+        self._send_events([*pipeline_tasks, *steps])
 
         # cannot delete all runs
         with self.api.raises(errors.bad_request.CannotRemoveAllRuns):
@@ -83,6 +98,9 @@ class TestPipelines(TestService):
         self.assertEqual({r.id for r in res.succeeded}, set(pipeline_tasks))
         tasks = self.api.tasks.get_all_ex(project=project).tasks
         self.assertEqual([task], [t.id for t in tasks])
+        # the runs' steps are deleted with them
+        res = self.api.tasks.get_all_ex(id=steps, search_hidden=True)
+        self.assertEqual(len(res.tasks), 0)
 
     def test_start_in_project(self):
         queue = self.api.queues.get_default().id
@@ -184,6 +202,44 @@ class TestPipelines(TestService):
             task=task, queue=queue, verify_watched_queue=True
         )
         self.assertEqual(res.queue_watched, True)
+
+    def _create_steps(self, project: str, controller: str) -> Sequence[str]:
+        return [
+            self.api.tasks.create(
+                name=f"Pipeline step {i}",
+                project=project,
+                type="training",
+                system_tags=["pipeline"],
+                parent=controller,
+            ).id
+            for i in range(2)
+        ]
+
+    def _send_events(self, tasks: Sequence[str]):
+        """
+        A scalar and a log line per task, so that deleting the tasks goes
+        through deleting their events. Once a task is deleted its events cannot
+        be read through the api any more, so the test can only make sure that
+        they exist before it
+        """
+        events = []
+        for task in tasks:
+            common = dict(worker="test", task=task, iter=1)
+            events.append(
+                dict(
+                    type="training_stats_scalar",
+                    metric="loss",
+                    variant="train",
+                    value=1.0,
+                    **common,
+                )
+            )
+            events.append(dict(type="log", msg="hello", level="info", **common))
+        self.api.send_batch("events.add_batch", events)
+
+        for task in tasks:
+            res = self.api.events.get_task_log(task=task)
+            self.assertEqual(len(res.events), 1)
 
     def _temp_project_and_task(self, name) -> Tuple[str, str]:
         project = self.create_temp(
