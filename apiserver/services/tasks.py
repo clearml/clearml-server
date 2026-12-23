@@ -86,6 +86,7 @@ from apiserver.bll.task import (
 from apiserver.bll.task.task_cleanup import (
     delete_task_events_and_collect_urls,
     schedule_task_events_for_delete,
+    should_schedule_events_delete,
     schedule_for_delete,
     CleanupResult,
 )
@@ -1095,9 +1096,6 @@ def _delete_task_events(
     delete_external_artifacts = delete_external_artifacts and config.get(
         "services.async_urls_delete.enabled", True
     )
-    async_events_collection = config.get(
-        "services.async_urls_delete.events_async", True
-    )
 
     if delete_external_artifacts:
         # Schedule model/artifact URLs for async file deletion (already known, no ES query needed)
@@ -1114,16 +1112,19 @@ def _delete_task_events(
                     can_delete_folders=False,
                 )
 
-    # Events are ALWAYS deleted from ES. The event urls (an unbounded scroll) are only
-    # used to schedule their deletion, never returned (TaskUrls.event_urls stays empty),
-    # so they are collected only when external artifacts are deleted. On the async path
-    # the service collects and schedules them itself.
+    # Events are ALWAYS deleted from ES, either by the async_urls_delete service or
+    # inline - see should_schedule_events_delete for which. The event urls (an unbounded
+    # scroll) are only used to schedule their deletion, never returned
+    # (TaskUrls.event_urls stays empty), so they are collected only when external
+    # artifacts are deleted, whichever path runs. On the async path the service
+    # collects and schedules them itself.
     collect_urls = delete_external_artifacts
-    if delete_external_artifacts and async_events_collection:
+    if should_schedule_events_delete(task_ids, delete_external_artifacts):
         schedule_task_events_for_delete(
             company=company_id,
             user=user_id,
             entity_ids=task_ids,
+            collect_urls=collect_urls,
         )
         if deleted_model_ids:
             schedule_task_events_for_delete(
@@ -1131,6 +1132,7 @@ def _delete_task_events(
                 user=user_id,
                 entity_ids=list(deleted_model_ids),
                 model=True,
+                collect_urls=collect_urls,
             )
     else:
         # Sync: events deleted inline. URLs collected only when needed.

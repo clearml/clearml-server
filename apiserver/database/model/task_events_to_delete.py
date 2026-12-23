@@ -52,6 +52,11 @@ class TaskEventsToDelete(AttributedDocument):
     # when the record was claimed. A claim that outlives processing_timeout_sec is taken
     # to belong to a worker that died and is given back
     processing_since = DateTimeField()
+    # whether the event urls are to be collected and scheduled for file deletion. False
+    # for a record queued only because the batch was too large to delete inline, where
+    # the caller did not ask for the external artifacts to be deleted. Defaults to true:
+    # a record written by the previous version has no such field and always meant yes
+    collect_urls = BooleanField(default=True)
     # the urls of the events were collected and scheduled for deletion. Set before the
     # events are deleted, so that a record picked up again does not repeat the two
     # unbounded scrolls, and cannot lose the urls to an index whose events are gone
