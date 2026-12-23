@@ -1072,6 +1072,14 @@ def _delete_task_events(
     if not tasks:
         return
     task_ids = list(tasks)
+    # the pipeline steps deleted along with the requested tasks
+    task_ids.extend(
+        set(
+            itertools.chain.from_iterable(
+                cr.deleted_task_ids for cr in tasks.values() if cr.deleted_task_ids
+            )
+        ).difference(task_ids)
+    )
     deleted_model_ids = set(
         itertools.chain.from_iterable(
             cr.deleted_model_ids for cr in tasks.values() if cr.deleted_model_ids
