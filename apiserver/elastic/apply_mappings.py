@@ -69,7 +69,7 @@ def apply_mappings_to_cluster(
 
         return res_list
 
-    es = Elasticsearch(hosts=hosts, http_auth=http_auth, **(es_args or {}))
+    es = Elasticsearch(hosts=hosts, basic_auth=http_auth, **(es_args or {}))
     root = HERE / "index_templates"
     if key:
         folders = [root / key]

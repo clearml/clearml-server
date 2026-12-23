@@ -98,7 +98,7 @@ def check_elastic_empty() -> bool:
             try:
                 es = Elasticsearch(
                     hosts=cluster_conf.get("hosts", None),
-                    http_auth=es_factory.get_credentials("events", cluster_conf),
+                    basic_auth=es_factory.get_credentials("events", cluster_conf),
                     **cluster_conf.get("args", {}),
                 )
                 return not (events_template() or events_legacy_template())
