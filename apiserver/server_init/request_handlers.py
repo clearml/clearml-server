@@ -156,6 +156,14 @@ class RequestHandlers:
 
     def _update_call_data(self, call, req):
         """Use request payload/form to fill call data or batched data"""
+        # a chunked body is read up to the limit only, so one that reaches it may have
+        # been cut and is rejected (a body of exactly the limit included)
+        if (
+            req.content_length is None
+            and req.max_content_length
+            and len(req.get_data()) >= req.max_content_length
+        ):
+            raise RequestEntityTooLarge()
         if req.content_type == "application/json-lines":
             items = []
             for i, line in enumerate(req.data.splitlines()):
