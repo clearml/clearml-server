@@ -367,7 +367,7 @@ def stopped(call: APICall, company_id, req_model: UpdateRequest):
     response_data_model=StartedResponse,
 )
 def started(call: APICall, company_id, request: UpdateRequest):
-    task = Task.objects(id=request.task).only("id", "status", "started").first()
+    task = Task.objects(id=request.task, company=company_id).only("id", "status", "started").first()
     if not task:
         raise errors.bad_request.InvalidId(task=task)
 

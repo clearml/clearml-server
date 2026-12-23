@@ -307,6 +307,7 @@ def _delete_models(
         # update unpublished tasks
         Task.objects(
             id__in=model_tasks,
+            company=company,
             project__nin=projects,
             status__ne=TaskStatus.published,
         ).update(

@@ -166,8 +166,8 @@ def create_report(call: APICall, company_id: str, request: CreateReportRequest):
     call.result.data = {"id": task.id, "project_id": project_id}
 
 
-def _delete_reports_project_if_empty(project_id):
-    project = Project.objects(id=project_id).only("basename").first()
+def _delete_reports_project_if_empty(company_id, project_id):
+    project = Project.objects(id=project_id, company=company_id).only("basename").first()
     if (
         project
         and project.basename == reports_project_name
@@ -334,7 +334,7 @@ def move(call: APICall, company_id: str, request: MoveReportRequest):
         project=project_id,
     )
 
-    _delete_reports_project_if_empty(task.project)
+    _delete_reports_project_if_empty(company_id=company_id, project_id=task.project)
 
     return {"project_id": project_id}
 
@@ -423,7 +423,7 @@ def delete(call: APICall, company_id, request: DeleteReportRequest):
         )
 
     task.delete()
-    _delete_reports_project_if_empty(task.project)
+    _delete_reports_project_if_empty(company_id=company_id, project_id=task.project)
 
     call.result.data = {"deleted": 1}
 
