@@ -12,6 +12,7 @@ from apiserver.database.errors import translate_errors_context
 from apiserver.utilities.partial_version import PartialVersion
 from .apicall import APICall
 from .auth import Identity
+from .auth.log_utils import format_call_info, get_call_context_info, quote_value
 from .endpoint import Endpoint
 from .errors import MalformedPathError, InvalidVersionError, CallFailedError
 from .util import parse_return_stack_on_code
@@ -253,6 +254,21 @@ class ServiceRepo(object):
         identity = cls._get_identity(call, endpoint=endpoint, ignore_error=ignore_error)
         return None if identity is None else identity.company
 
+    @staticmethod
+    def _error_console_msg(call: APICall, console_msg: str) -> str:
+        msg = call.result.msg
+        if call.result.code != 401:
+            return f"{console_msg}, msg={msg}"
+        # a 401 msg may hold client-controlled text (e.g. a token parsing error),
+        # always quoted so that it cannot spoof the call info that follows it
+        msg = quote_value(msg, force_quote=True)
+        try:
+            call_info = format_call_info(get_call_context_info(call))
+        except Exception:
+            log.exception("Failed composing call info")
+            return f"{console_msg}, msg={msg}"
+        return f"{console_msg}, msg={msg}, call info: {call_info}"
+
     @classmethod
     def handle_call(cls, call: APICall, load_data_callback: Callable = None):
         company = None
@@ -324,9 +340,9 @@ class ServiceRepo(object):
             if call.result.code < 300:
                 log.info(console_msg)
             else:
-                console_msg = f"{console_msg}, msg={call.result.msg}"
+                console_msg = cls._error_console_msg(call, console_msg)
                 if call.result.code < 500:
-                    log.warn(console_msg)
+                    log.warning(console_msg)
                 else:
                     log.error(console_msg)
 
