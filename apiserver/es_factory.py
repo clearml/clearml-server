@@ -88,10 +88,11 @@ def reap_completed_es_tasks(es: Elasticsearch):
     background events deletion, see services.tasks.async_events_delete). ES never
     removes them, so the index would grow without bound.
 
-    The async_urls_delete service polls the results of its own deletions for up to
-    services.async_urls_delete.es_task_max_wait_sec after they started, so the
-    retention, which is measured from the same origin since .tasks has no completion
-    time, must stay above that or a watched deletion can lose its result to the reap.
+    The async_urls_delete service reads the result of each of its deletions within a
+    poll interval of the deletion finishing, and anything removed here finished at
+    least the retention plus the reap interval ago. So a result is removed before the
+    service read it only if the service did not run for about that long, and the
+    deletion is then started again as an unknown task: repeated work, nothing lost.
 
     Removed are the completed results whose action is delete_by_query on an events-
     index, that started over twice completed_tasks_retention_sec ago and ran for

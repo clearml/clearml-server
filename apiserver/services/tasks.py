@@ -1119,49 +1119,44 @@ def _delete_task_events(
     # artifacts are deleted, whichever path runs. On the async path the service
     # collects and schedules them itself.
     collect_urls = delete_external_artifacts
-    if should_schedule_events_delete(task_ids, delete_external_artifacts):
-        schedule_task_events_for_delete(
-            company=company_id,
-            user=user_id,
-            entity_ids=task_ids,
-            collect_urls=collect_urls,
-        )
-        if deleted_model_ids:
+    event_urls = set()
+    # the tasks and their deleted output models are decided apart, each by its own
+    # count: a few tasks may take a large batch of models with them, and the other way
+    # round
+    for entity_ids, model, deleted in (
+        (task_ids, False, entity_deleted),
+        (list(deleted_model_ids), True, True),
+    ):
+        if not entity_ids:
+            continue
+        if should_schedule_events_delete(entity_ids, delete_external_artifacts):
             schedule_task_events_for_delete(
                 company=company_id,
                 user=user_id,
-                entity_ids=list(deleted_model_ids),
-                model=True,
+                entity_ids=entity_ids,
+                model=model,
                 collect_urls=collect_urls,
             )
-    else:
-        # Sync: events deleted inline. URLs collected only when needed.
-        event_urls = delete_task_events_and_collect_urls(
-            company=company_id,
-            task_ids=task_ids,
-            wait_for_delete=sync_delete,
-            collect_urls=collect_urls,
-            entity_deleted=entity_deleted,
-        )
-        if deleted_model_ids:
+        else:
+            # Sync: events deleted inline. URLs collected only when needed.
             event_urls.update(
                 delete_task_events_and_collect_urls(
                     company=company_id,
-                    task_ids=list(deleted_model_ids),
-                    model=True,
+                    task_ids=entity_ids,
+                    model=model,
                     wait_for_delete=sync_delete,
                     collect_urls=collect_urls,
-                    entity_deleted=True,
+                    entity_deleted=deleted,
                 )
             )
-        if delete_external_artifacts and event_urls:
-            schedule_for_delete(
-                task_id=task_ids[0],
-                company=company_id,
-                user=user_id,
-                urls=event_urls,
-                can_delete_folders=False,
-            )
+    if delete_external_artifacts and event_urls:
+        schedule_for_delete(
+            task_id=task_ids[0],
+            company=company_id,
+            user=user_id,
+            urls=event_urls,
+            can_delete_folders=False,
+        )
 
 
 @endpoint(

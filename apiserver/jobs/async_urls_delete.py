@@ -68,22 +68,30 @@ log = config.logger(f"JOB-{Path(__file__).name}")
 conf = config.get("services.async_urls_delete")
 max_retries = conf.get("max_retries", 3)
 retry_timeout = timedelta(seconds=conf.get("retry_timeout_sec", 60))
-processing_timeout = timedelta(seconds=conf.get("processing_timeout_sec", 3600))
-es_task_poll_interval = timedelta(seconds=conf.get("es_task_poll_interval_sec", 30))
-es_task_max_wait = timedelta(seconds=conf.get("es_task_max_wait_sec", 86400))
-# 0 or less falls back to the default, like max_entities_per_record: a ceiling of 0
-# would stop every deletion and a drain bound of 0 would never take a record
-max_deletions_in_flight = conf.get("max_deletions_in_flight", 5)
-if not max_deletions_in_flight or max_deletions_in_flight <= 0:
-    max_deletions_in_flight = 5
-max_records_per_drain = conf.get("max_records_per_drain", 100)
-if not max_records_per_drain or max_records_per_drain <= 0:
-    max_records_per_drain = 100
+
+
+def positive_setting(name: str, default):
+    """
+    A setting that only makes sense above 0, with 0 or less falling back to the default:
+    a processing timeout of 0 would reclaim every record as soon as it is claimed, a
+    poll interval of 0 would ask ES about every deletion on every pass, a max wait of 0
+    would fail every deletion at its first poll, a ceiling of 0 would stop every
+    deletion and a drain bound of 0 would never take a record
+    """
+    value = conf.get(name, default)
+    return value if value and value > 0 else default
+
+
+processing_timeout = timedelta(seconds=positive_setting("processing_timeout_sec", 3600))
+es_task_poll_interval = timedelta(
+    seconds=positive_setting("es_task_poll_interval_sec", 30)
+)
+es_task_max_wait = timedelta(seconds=positive_setting("es_task_max_wait_sec", 86400))
+max_deletions_in_flight = positive_setting("max_deletions_in_flight", 5)
+max_records_per_drain = positive_setting("max_records_per_drain", 100)
 # 0 or less disables the bypass of the ceiling, every deletion is then counted
 small_deletion_max_events = conf.get("small_deletion_max_events", 50000) or 0
-max_small_deletions_in_flight = conf.get("max_small_deletions_in_flight", 20)
-if not max_small_deletions_in_flight or max_small_deletions_in_flight <= 0:
-    max_small_deletions_in_flight = 20
+max_small_deletions_in_flight = positive_setting("max_small_deletions_in_flight", 20)
 # what start_events_deletion started, the ceiling it counts against
 LARGE_DELETION = "large"
 SMALL_DELETION = "small"

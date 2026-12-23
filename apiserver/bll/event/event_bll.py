@@ -84,10 +84,15 @@ async_delete_threshold = config.get(
 _max_entities_per_record = config.get(
     "services.async_urls_delete.max_entities_per_record", 1000
 )
-max_entities_per_delete = (
-    _max_entities_per_record
-    if _max_entities_per_record and _max_entities_per_record > 0
-    else 1000
+# capped at the default index.max_terms_count of ES: one delete_by_query is a terms
+# query over the entities of a record, and ES rejects one with more terms than that
+max_entities_per_delete = min(
+    (
+        _max_entities_per_record
+        if _max_entities_per_record and _max_entities_per_record > 0
+        else 1000
+    ),
+    65536,
 )
 
 
