@@ -108,6 +108,21 @@ class QueueBLL(object):
 
             return queue
 
+    def get_by_task_id(self, company_id: str, task_id: str) -> Queue:
+        queue = (
+            Queue.objects(company=company_id, entries__task=task_id)
+            .only("id", "name", "display_name")
+            .first()
+        )
+
+        if not queue:
+            raise errors.bad_request.InvalidId(
+                task=task_id,
+                company=company_id,
+            )
+
+        return queue
+
     def get_default(self, company_id: str) -> Queue:
         """
         Get the default queue

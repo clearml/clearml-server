@@ -5,7 +5,6 @@ from mongoengine import Q
 from apiserver.apierrors import errors
 from apiserver.apimodels.base import UpdateResponse
 from apiserver.apimodels.queues import (
-    GetDefaultResp,
     CreateRequest,
     DeleteRequest,
     UpdateRequest,
@@ -24,6 +23,7 @@ from apiserver.apimodels.queues import (
     AddTaskRequest,
     RemoveTaskRequest,
     MoveTaskToQueueRequest,
+    GetByTaskIdRequest,
 )
 from apiserver.bll.model import Metadata
 from apiserver.bll.queue import QueueBLL
@@ -61,10 +61,26 @@ def get_by_id(call: APICall, company_id, request: GetByIdRequest):
     call.result.data = {"queue": queue_dict}
 
 
-@endpoint("queues.get_default", min_version="2.4", response_data_model=GetDefaultResp)
-def get_by_id_2_4(call: APICall):
-    queue = queue_bll.get_default(call.identity.company)
-    call.result.data_model = GetDefaultResp(id=queue.id, name=queue.name)
+@endpoint("queues.get_by_task_id")
+def get_by_task_id(call: APICall, company: str, request: GetByTaskIdRequest):
+    queue = queue_bll.get_by_task_id(company_id=company, task_id=request.task)
+
+    call.result.data = {
+        "id": queue.id,
+        "name": queue.name,
+        "display_name": queue.display_name,
+    }
+
+
+@endpoint("queues.get_default")
+def get_default(call: APICall, company: str, _):
+    queue = queue_bll.get_default(company)
+
+    call.result.data = {
+        "id": queue.id,
+        "name": queue.name,
+        "display_name": queue.display_name,
+    }
 
 
 def _hidden_query(data: dict) -> Q:

@@ -10,11 +10,6 @@ from apiserver.apimodels.metadata import (
 )
 
 
-class GetDefaultResp(Base):
-    id = StringField(required=True)
-    name = StringField(required=True)
-
-
 class CreateRequest(Base):
     name = StringField(required=True)
     display_name = StringField()
@@ -29,6 +24,10 @@ class QueueRequest(Base):
 
 class GetByIdRequest(QueueRequest):
     max_task_entries = IntField()
+
+
+class GetByTaskIdRequest(Base):
+    task = StringField(required=True)
 
 
 class GetAllRequest(Base):
