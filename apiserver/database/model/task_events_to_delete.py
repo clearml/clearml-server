@@ -25,7 +25,7 @@ class TaskEventsToDelete(AttributedDocument):
     events from ES. Created during task/project/model deletion and task reset and
     processed by the async_urls_delete worker. For the entities that still exist
     when it is processed (reset tasks) only the events written up to `created` are
-    deleted.
+    deleted. The record is kept until ES reports the deletion finished.
     """
 
     meta = {
@@ -48,6 +48,26 @@ class TaskEventsToDelete(AttributedDocument):
     # when the record was claimed. A claim that outlives processing_timeout_sec is taken
     # to belong to a worker that died and is given back
     processing_since = DateTimeField()
+    # the urls of the events were collected and scheduled for deletion. Set before the
+    # events are deleted, so that a record picked up again does not repeat the two
+    # unbounded scrolls, and cannot lose the urls to an index whose events are gone
+    urls_scheduled = BooleanField(default=False)
+    # the ES tasks doing the deletion, kept so that a record picked up again polls them
+    # instead of starting the deletion a second time over the same events
+    es_task_ids = ListField(StringField())
+    es_task_started = DateTimeField()
+    # the record is asked about again once this is older than es_task_poll_interval_sec
+    es_task_checked = DateTimeField()
+    # how far the ES tasks of this record had got at the last poll, and when that last
+    # advanced. The watch gives up on a deletion that stopped making progress rather than
+    # on one that is merely taking long: at the configured rate a deletion of tens of
+    # millions of events is legitimately hours of work
+    es_task_progress = IntField()
+    es_task_progressed = DateTimeField()
+    # es_task_ids do not cover all the events of the record: the start failed after ES
+    # accepted some of the chunks, or ES lost track of some of the tasks. Once the ones
+    # it holds are finished the deletion is started over instead of the record released
+    es_task_incomplete = BooleanField(default=False)
     last_failure_time = DateTimeField()
     last_failure_reason = StringField()
     status = EnumField(TaskEventsDeleteStatus, default=TaskEventsDeleteStatus.created)

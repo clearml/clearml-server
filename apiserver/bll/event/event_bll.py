@@ -1305,6 +1305,76 @@ class EventBLL(object):
         value = config.get("services.events.max_entities_per_scheduled_delete", 10000)
         return max(value if value and value > 0 else 10000, 100)
 
+    def delete_task_events_in_background(
+        self,
+        company_id: str,
+        task_ids: Sequence[str],
+        model: bool = False,
+        op_ids: List[str] = None,
+        cutoff: EventsCutoff = None,
+    ) -> Sequence[str]:
+        """
+        Schedule the events deletion in ES and return the ids of the ES tasks that are
+        doing it. For an unattended caller that will poll them to completion: the
+        deletion is throttled, nothing is waited for on the connection and no refresh is
+        asked for, since nothing is about to read the result.
+
+        The ids are collected into 'op_ids' if the caller passes one, so that a failure
+        part way through the chunks does not lose the ES tasks that were already started:
+        those keep deleting, and the caller can persist them and poll them instead of
+        issuing the same chunks again.
+
+        The synchronous size limit is deliberately not consulted. It answers "will the
+        caller still be there when this finishes", and a worker always will be - it holds
+        a record in mongo rather than an open request, so it can wait for as long as the
+        deletion takes.
+
+        If 'cutoff' is passed, only the events that it does not exclude are deleted
+        """
+        if op_ids is None:
+            op_ids = []
+
+        if check_empty_data(self.es, company_id, EventType.all):
+            # a missing index makes ES raise, so without this every retry would fail
+            # the same way and the record would end up marked as failed
+            return op_ids
+
+        params = self._get_events_deletion_params(async_delete=True, refresh=False)
+        # throttled whatever services.tasks.async_events_delete says: that setting is
+        # about whether a caller may wait, and here nobody does. Unthrottled, the
+        # deletion would run at whatever speed ES manages, which is the load the queue
+        # exists to pace
+        rps = config.get("services.events.max_async_deleted_events_per_sec", 10000)
+        if rps and rps > 0:
+            params["requests_per_second"] = rps
+
+        with translate_errors_context():
+            for tasks in chunked_iter(task_ids, self._scheduled_delete_batch_size()):
+                es_res = delete_company_events(
+                    es=self.es,
+                    company_id=company_id,
+                    event_type=EventType.all,
+                    body={"query": get_task_events_query(tasks, cutoff)},
+                    **params,
+                )
+                if op_id := es_res.get("task"):
+                    op_ids.append(op_id)
+                else:
+                    # ES answers an asynchronous by-query with the id of the task doing
+                    # it, so this should not happen. It is raised rather than logged
+                    # because the caller cannot tell it apart from a clean "there was
+                    # nothing to delete", which is the one answer that makes it drop its
+                    # queue record - and this chunk was accepted, so the record was the
+                    # only thing that would ever have come back for those events. The
+                    # ids collected so far are already in op_ids and the caller keeps
+                    # them, so the retry polls the chunks that did answer
+                    raise Exception(
+                        f"ES did not report a task for the events deletion of {tasks} "
+                        f"of company {company_id}"
+                    )
+
+        return op_ids
+
     def delete_task_events(
         self,
         company_id,
