@@ -5,7 +5,7 @@ from functools import partial
 from boltons.iterutils import first
 from flask import request, Response, redirect
 from werkzeug.datastructures import ImmutableMultiDict
-from werkzeug.exceptions import BadRequest
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 from werkzeug.http import quote_header_value
 
 from apiserver.apierrors import APIError
@@ -179,8 +179,9 @@ class RequestHandlers:
             call.data = body
 
     def _call_or_empty_with_error(self, call, req, msg, code=500, subcode=0):
+        # no files: reading them parses the body, which may be what just failed
         call = call or APICall(
-            "", remote_addr=req.remote_addr, headers=dict(req.headers), files=req.files
+            "", remote_addr=req.remote_addr, headers=dict(req.headers)
         )
         call.set_error_result(msg=msg, code=code, subcode=subcode)
         return call
@@ -227,6 +228,8 @@ class RequestHandlers:
             call.log_api = False
         except BadRequest as ex:
             call = self._call_or_empty_with_error(call, req, ex.description, 400)
+        except RequestEntityTooLarge as ex:
+            call = self._call_or_empty_with_error(call, req, ex.description, ex.code)
         except BaseError as ex:
             call = self._call_or_empty_with_error(
                 call, req, ex.msg, ex.code, ex.subcode
@@ -245,6 +248,8 @@ class RequestHandlers:
             self._update_call_data(call, req)
         except BadRequest as ex:
             call.set_error_result(msg=ex.description, code=400)
+        except RequestEntityTooLarge as ex:
+            call.set_error_result(msg=ex.description, code=ex.code)
         except BaseError as ex:
             call.set_error_result(msg=ex.msg, code=ex.code, subcode=ex.subcode)
         except APIError as ex:
