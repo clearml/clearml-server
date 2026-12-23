@@ -40,7 +40,10 @@ from apiserver.apierrors import errors
 from apiserver.bll.event.event_metrics import EventMetrics
 from apiserver.bll.task import TaskBLL
 from apiserver.config_repo import config
-from apiserver.database.errors import translate_errors_context
+from apiserver.database.errors import (
+    ElasticErrorsHandler,
+    translate_errors_context,
+)
 from apiserver.database.model.task.task import TaskStatus
 from apiserver.redis_manager import redman
 from apiserver.service_repo.auth import Identity
@@ -52,6 +55,17 @@ EVENT_TYPES: Set[str] = set(et.value for et in EventType if et != EventType.all)
 LOCKED_TASK_STATUSES = (TaskStatus.publishing, TaskStatus.published)
 MAX_LONG = 2**63 - 1
 MIN_LONG = -(2**63)
+# a batch can carry hundreds of thousands of events and all of them may be
+# rejected, so log a sample of the failures instead of every single one
+MAX_LOGGED_INDEXING_FAILURES = 10
+# an ES error reason can quote the offending field value, so cap each logged failure
+MAX_LOGGED_INDEXING_FAILURE_LEN = 1000
+# events rejected by ES with 429 (bulk queue full) are resent by streaming_bulk
+# after a blocking backoff of 0.5s and then 1s. The backoff runs per chunk that
+# had rejections, so keep it short: it adds up to 1.5s per chunk to the call
+BULK_INDEX_MAX_RETRIES = 2
+BULK_INDEX_INITIAL_BACKOFF_SEC = 0.5
+BULK_INDEX_MAX_BACKOFF_SEC = 1
 
 
 log = config.logger(__file__)
@@ -140,6 +154,31 @@ class EventBLL(object):
                 res.update(ids)
 
             return res
+
+    def _refresh_added_events(self, actions: Sequence[dict]):
+        """
+        Make the events just written visible to the next reader, in one refresh for the
+        whole call rather than one per bulk chunk.
+
+        Nothing in the server itself needs it: the counts in the response come from the
+        bulk result. It is for a caller reading its own events straight back, so a
+        deployment whose clients poll can turn it off (services.events.refresh_on_add).
+
+        A failed refresh is logged and not raised, since the events are indexed either way.
+        """
+        if not config.get("services.events.refresh_on_add", True):
+            return
+
+        indices = sorted({a["_index"] for a in actions if a.get("_index")})
+        if not indices:
+            return
+
+        try:
+            self.es.indices.refresh(index=",".join(indices))
+        except Exception as ex:
+            log.warning(
+                f"Failed refreshing {','.join(indices)} after adding events: {ex}"
+            )
 
     def add_events(
         self,
@@ -249,13 +288,13 @@ class EventBLL(object):
                 event["worker"] = worker
 
             # force iter to be a long int
-            iter = event.get("iter")
-            if iter is not None:
-                iter = int(iter)
-                if iter > MAX_LONG or iter < MIN_LONG:
+            event_iter = event.get("iter")
+            if event_iter is not None:
+                event_iter = int(event_iter)
+                if event_iter > MAX_LONG or event_iter < MIN_LONG:
                     errors_per_type[invalid_iteration_error] += 1
                     continue
-                event["iter"] = iter
+                event["iter"] = event_iter
 
             # used to have "values" to indicate array. no need anymore
             if "values" in event:
@@ -279,11 +318,11 @@ class EventBLL(object):
                 es_action["_id"] = dbutils.id()
 
             if (
-                iter is not None
+                event_iter is not None
                 and event.get("metric") not in self._skip_iteration_for_metric
             ):
                 task_iteration[task_or_model_id] = max(
-                    iter, task_iteration[task_or_model_id]
+                    event_iter, task_iteration[task_or_model_id]
                 )
 
             if model_event:
@@ -318,6 +357,7 @@ class EventBLL(object):
             )
 
         added = 0
+        failed_to_index = 0
         with translate_errors_context():
             if actions:
                 chunk_size = 500
@@ -329,14 +369,45 @@ class EventBLL(object):
                         actions,
                         chunk_size=chunk_size,
                         # thread_count=8,
-                        refresh=True,
+                        # no refresh: it would run once per chunk, the call
+                        # refreshes once below. Rejected events are reported
+                        # per event instead of failing the whole batch
+                        raise_on_error=False,
+                        # the events still rejected with 429 after the
+                        # retries are reported as failed ones
+                        max_retries=BULK_INDEX_MAX_RETRIES,
+                        initial_backoff=BULK_INDEX_INITIAL_BACKOFF_SEC,
+                        max_backoff=BULK_INDEX_MAX_BACKOFF_SEC,
                     )
                 ) as it:
                     for success, info in it:
                         if success:
                             added += 1
                         else:
+                            # an index made read-only by low disk space still
+                            # fails the call with LowDiskSpace, as it did when
+                            # streaming_bulk raised BulkIndexError for it
+                            ElasticErrorsHandler.bulk_meta_error(info)
+                            failed_to_index += 1
+                            if failed_to_index <= MAX_LOGGED_INDEXING_FAILURES:
+                                log.warning(
+                                    "Failed indexing event: "
+                                    f"{str(info)[:MAX_LOGGED_INDEXING_FAILURE_LEN]}"
+                                )
                             errors_per_type["Error when indexing events batch"] += 1
+
+                if failed_to_index > MAX_LOGGED_INDEXING_FAILURES:
+                    log.warning(
+                        f"Failed indexing {failed_to_index} events, "
+                        f"only the first {MAX_LOGGED_INDEXING_FAILURES} were logged"
+                    )
+
+                if not added:
+                    # nothing was stored, so do not update the tasks and models
+                    # from these events
+                    raise errors.bad_request.EventsNotAdded(**errors_per_type)
+
+                self._refresh_added_events(actions)
 
             now = datetime.utcnow()
             for model_id in used_model_ids:
@@ -373,7 +444,8 @@ class EventBLL(object):
                     last_update=now,
                 )
 
-            # this is for backwards compatibility with streaming bulk throwing exception on those
+            # an out of range iteration fails the whole call, even though the
+            # other events were indexed and the tasks updated
             invalid_iterations_count = errors_per_type.get(invalid_iteration_error)
             if invalid_iterations_count:
                 raise BulkIndexError(
