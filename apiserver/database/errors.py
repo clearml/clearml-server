@@ -59,7 +59,7 @@ def throws_default_error(err_cls, shorten_width: int = None):
 # noinspection RegExpRedundantEscape
 class ElasticErrorsHandler(object):
     @classmethod
-    def _bulk_meta_error(cls, error):
+    def bulk_meta_error(cls, error):
         try:
             _, err_type = next(dpath.search(error, "*/error/type", yielded=True))
             _, reason = next(dpath.search(error, "*/error/reason", yielded=True))
@@ -81,7 +81,7 @@ class ElasticErrorsHandler(object):
         # Currently we only handle the first error
         error = e.errors[0]
 
-        cls._bulk_meta_error(error)
+        cls.bulk_meta_error(error)
 
         # Else try returning a better error string
         for _, reason in dpath.search(e.errors[0], "*/error/reason", yielded=True):

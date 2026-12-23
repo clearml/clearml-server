@@ -324,6 +324,37 @@ class TestTaskEvents(TestService):
         res = self.api.events.get_task_events(task=task)
         self.assertEqual(len(res.events), 1)
 
+    def test_events_rejected_by_es(self):
+        task = self._temp_task()
+        # these events pass the server side validation and are rejected by
+        # elasticsearch itself since the events mapping declares worker as a keyword
+        events = [
+            self._create_task_event(
+                "training_debug_image",
+                task,
+                iteration=1,
+                metric=f"Rejected{idx}",
+                worker={"not": "a string"},
+            )
+            for idx in range(2)
+        ]
+        # failure if no events added
+        with self.api.raises(errors.bad_request.EventsNotAdded):
+            self.send_batch(events)
+
+        events.append(
+            self._create_task_event(
+                "training_debug_image", task=task, iteration=1, metric="Accepted"
+            )
+        )
+        # the rejected events no longer discard the whole batch
+        res = self.send_batch(events)
+        self.assertEqual(res["added"], 1)
+        self.assertEqual(res["errors"], 2)
+        self.assertEqual(sum(res["errors_info"].values()), 2)
+        res = self.api.events.get_task_events(task=task)
+        self.assertEqual([e.metric for e in res.events], ["Accepted"])
+
     def test_task_logs(self):
         task = self._temp_task()
         timestamp = es_factory.get_timestamp_millis()
