@@ -3,8 +3,7 @@ from uuid import uuid4
 import jwt
 
 from datetime import datetime, timedelta
-
-from jwt.algorithms import get_default_algorithms
+from typing import Optional
 
 from apiserver.apierrors import errors
 from apiserver.config_repo import config
@@ -13,9 +12,32 @@ from apiserver.database.model.auth import Role
 from .auth_type import AuthType
 from .payload import Payload
 
-token_secret = config.get("secure.auth.token_secret")
-
 log = config.logger(__file__)
+
+# set by the server on startup, see init_token_secret. Not read from the config here:
+# importing this module must not need the database
+_token_secret: Optional[str] = None
+
+
+def set_token_secret(secret: str):
+    global _token_secret
+    _token_secret = secret
+
+
+def get_token_secret() -> str:
+    """
+    The key that signs and verifies the tokens. A process that did not set it (the
+    async delete service, the command line tools) resolves it on the first use
+    """
+    if _token_secret:
+        return _token_secret
+
+    from apiserver.mongo.initialize.token_secret import resolve_token_secret
+
+    secret, cacheable = resolve_token_secret()
+    if cacheable:
+        set_token_secret(secret)
+    return secret
 
 
 class Token(Payload):
@@ -80,7 +102,7 @@ class Token(Payload):
 
     def encode(self, **extra_payload):
         payload = self.to_dict(**extra_payload)
-        return jwt.encode(payload, token_secret)
+        return jwt.encode(payload, get_token_secret())
 
     @classmethod
     def decode(cls, encoded_token, verify=True):
@@ -89,8 +111,9 @@ class Token(Payload):
         )
         return jwt.decode(
             encoded_token,
-            token_secret,
-            algorithms=get_default_algorithms(),
+            # an unverified decode does not need the key
+            get_token_secret() if verify else None,
+            algorithms=["HS256"],
             options=options,
         )
 

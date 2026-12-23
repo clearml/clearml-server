@@ -23,6 +23,8 @@ _migration_file_pattern = re.compile("^[0-9]+_[0-9]+_[0-9]+(_(pre|post)[0-9]+)?$
 
 
 def check_mongo_empty() -> bool:
+    # the settings collection is not checked: the token signing key is stored there
+    # before the database is initialized
     for alias in utils.get_options(Database):
         collection_names = get_db(alias).list_collection_names()
         if collection_names and any(
