@@ -15,6 +15,7 @@ from apiserver.database.model import AttributedDocument
 
 class TaskEventsDeleteStatus(StrEnum):
     created = "created"
+    processing = "processing"
     failed = "failed"
 
 
@@ -44,6 +45,9 @@ class TaskEventsToDelete(AttributedDocument):
     model = BooleanField(default=False)
     created = DateTimeField(required=True)
     retry_count = IntField(default=0)
+    # when the record was claimed. A claim that outlives processing_timeout_sec is taken
+    # to belong to a worker that died and is given back
+    processing_since = DateTimeField()
     last_failure_time = DateTimeField()
     last_failure_reason = StringField()
     status = EnumField(TaskEventsDeleteStatus, default=TaskEventsDeleteStatus.created)
