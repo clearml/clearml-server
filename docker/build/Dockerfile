@@ -1,6 +1,6 @@
 FROM node:20-bookworm-slim as webapp_builder
 
-ARG CLEARML_WEB_GIT_URL=https://github.com/allegroai/clearml-web.git
+ARG CLEARML_WEB_GIT_URL=https://github.com/clearml/clearml-web.git
 
 USER root
 WORKDIR /opt
