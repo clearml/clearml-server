@@ -27,4 +27,4 @@ class StartPipelineRequest(models.Base):
     verify_watched_queue = fields.BoolField(default=False)
     new_project_name = fields.StringField()
     new_pipeline_name = fields.StringField()
-    new_pipeline_version = fields.IntField()
+    new_pipeline_version = fields.StringField()

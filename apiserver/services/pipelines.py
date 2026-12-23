@@ -2,6 +2,8 @@ import re
 from functools import partial
 from typing import Sequence
 
+from packaging import version
+
 from apiserver.apierrors import errors
 from apiserver.apimodels.pipelines import (
     StartPipelineRequest,
@@ -29,7 +31,7 @@ task_bll = TaskBLL()
 queue_bll = QueueBLL()
 
 
-def _update_task_name(company_id: str, task: Task, version: int):
+def _update_task_name(company_id: str, task: Task):
     if not task or not task.project:
         return
 
@@ -39,11 +41,10 @@ def _update_task_name(company_id: str, task: Task, version: int):
 
     _, _, name_prefix = project.name.rpartition("/")
     name_mask = re.compile(rf"{re.escape(name_prefix)}( #\d+)?$")
-    if not version:
-        version = Task.objects(
-            project=task.project, company=company_id, system_tags__in=["pipeline"], name=name_mask
-        ).count()
-    new_name = f"{name_prefix} #{version}" if version > 0 else name_prefix
+    run_number = Task.objects(
+        project=task.project, company=company_id, system_tags__in=["pipeline"], name=name_mask
+    ).count()
+    new_name = f"{name_prefix} #{run_number}" if run_number > 0 else name_prefix
     task.update(name=new_name)
 
 
@@ -162,6 +163,15 @@ def check_new_run(call: APICall, company: str, request: CheckNewRunRequest):
 
 @endpoint("pipelines.start_pipeline")
 def start_pipeline(call: APICall, company_id: str, request: StartPipelineRequest):
+    runtime = None
+    if request.new_pipeline_version:
+        try:
+            version.parse(request.new_pipeline_version)
+        except Exception as ex:
+            raise errors.bad_request.ValidationError(f"Invalid pipeline version: {str(ex)}")
+
+        runtime = {"version": request.new_pipeline_version}
+
     hyperparams = None
     if request.args:
         hyperparams = {
@@ -194,12 +204,13 @@ def start_pipeline(call: APICall, company_id: str, request: StartPipelineRequest
         company_id=company_id,
         user_id=call.identity.user,
         task_id=request.task,
+        runtime=runtime,
         hyperparams_overrides=hyperparams,
         new_project_name=target_project_name,
         new_project_system_tags=new_project_system_tags,
     )
 
-    _update_task_name(company_id, task, request.new_pipeline_version)
+    _update_task_name(company_id, task)
 
     queued, res = enqueue_task(
         task_id=task.id,

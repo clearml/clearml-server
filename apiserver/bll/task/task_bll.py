@@ -207,6 +207,7 @@ class TaskBLL:
         hyperparams: Optional[dict] = None,
         configuration: Optional[dict] = None,
         container: Optional[dict] = None,
+        runtime: Optional[dict] = None,
         execution_overrides: Optional[dict] = None,
         script_overrides: Optional[dict] = None,
         input_models: Optional[Sequence[TaskInputModel]] = None,
@@ -355,6 +356,7 @@ class TaskBLL:
             execution=ensure_int_labels(execution_dict),
             configuration=params_dict.get("configuration") or task.configuration,
             hyperparams=params_dict.get("hyperparams") or task.hyperparams,
+            runtime=runtime,
         )
         cls.validate(
             new_task,
