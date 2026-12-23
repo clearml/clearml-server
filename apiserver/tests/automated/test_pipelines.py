@@ -100,8 +100,14 @@ class TestPipelines(TestService):
         # no need to create a new project
         res = self.api.pipelines.check_new_run(task=task, new_project_name=new_project_name)
         self.assertEqual(expected_project_name, res.existing_project.name)
-        res = self.api.pipelines.start_pipeline(task=task, queue=queue, new_project_name=new_project_name)
+        new_pipeline_version = "1.5.3"
+        res = self.api.pipelines.start_pipeline(
+            task=task, queue=queue, new_project_name=new_project_name, new_pipeline_version=new_pipeline_version
+        )
         self.assertEqual(expected_project_name, res.new_project.name)
+        pipeline_id = res.pipeline
+        pipeline_task = self.api.tasks.get_by_id(task=pipeline_id).task
+        self.assertEqual(pipeline_task.runtime.version, new_pipeline_version)
 
         # cannot create a pipeline under another pipeline
         with self.api.raises(errors.bad_request.ProjectAlreadyPipeline):
