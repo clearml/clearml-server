@@ -52,6 +52,7 @@ log = config.logger(f"JOB-{Path(__file__).name}")
 conf = config.get("services.async_urls_delete")
 max_retries = conf.get("max_retries", 3)
 retry_timeout = timedelta(seconds=conf.get("retry_timeout_sec", 60))
+processing_timeout = timedelta(seconds=conf.get("processing_timeout_sec", 3600))
 max_failed_records = conf.get("max_failed_records", 100000) or 0
 max_failed_check_interval = timedelta(
     seconds=conf.get("max_failed_check_interval_sec", 600)
@@ -706,12 +707,48 @@ class GoogleCloudStorage(Storage):
         )
 
 
+def reclaim_abandoned_event_deletions(now: datetime):
+    """
+    Give back the records whose claim outlived processing_timeout: the worker that held
+    them is gone. The retry count is incremented so that a record that keeps killing its
+    worker eventually gives up rather than looping forever, and the ones that reach the
+    limit are marked as failed in the same update - leaving them as created with the count
+    at the limit would make them invisible to both the selection below and to any status
+    based reporting
+    """
+    stale = Q(status=TaskEventsDeleteStatus.processing) & Q(
+        processing_since__lt=now - processing_timeout
+    )
+    given_up = TaskEventsToDelete.objects(
+        stale & Q(retry_count__gte=max_retries - 1)
+    ).update(
+        status=TaskEventsDeleteStatus.failed,
+        inc__retry_count=1,
+        last_failure_time=now,
+        last_failure_reason="the claim expired repeatedly",
+    )
+    reclaimed = TaskEventsToDelete.objects(
+        stale & Q(retry_count__lt=max_retries - 1)
+    ).update(status=TaskEventsDeleteStatus.created, inc__retry_count=1)
+
+    if reclaimed or given_up:
+        log.warning(
+            f"Reclaimed {reclaimed} abandoned events deletion(s), gave up on {given_up}"
+        )
+
+
 def process_task_events_to_delete():
     """
-    Process the next pending TaskEventsToDelete record.
+    Claim the next pending TaskEventsToDelete record and process it.
     Returns True if any records were processed.
     """
     now = datetime.utcnow()
+    reclaim_abandoned_event_deletions(now)
+
+    # claimed with one findAndModify, so that two workers cannot take the same record:
+    # the selection is deterministically ordered, so without the claim every instance
+    # would pick the same one and run the same two unbounded scrolls and the same
+    # delete_by_query over the same documents
     record = TaskEventsToDelete.objects(
         Q(status=TaskEventsDeleteStatus.created)
         & Q(retry_count__lt=max_retries)
@@ -719,7 +756,11 @@ def process_task_events_to_delete():
             Q(last_failure_time__exists=False)
             | Q(last_failure_time__lt=now - retry_timeout)
         )
-    ).order_by("retry_count").first()
+    ).order_by("retry_count").modify(
+        new=True,
+        status=TaskEventsDeleteStatus.processing,
+        processing_since=now,
+    )
 
     if not record:
         return False
@@ -730,9 +771,9 @@ def process_task_events_to_delete():
 
 def process_task_events_record(record: TaskEventsToDelete):
     """
-    Collect the event URLs of the record entities from ES, schedule them for file
-    deletion, then delete the events from ES. On a failure the record is left for a
-    retry, or marked as failed once its retries are used up
+    Collect the event URLs of the claimed record entities from ES, schedule them for
+    file deletion, then delete the events from ES. On a failure the record is given
+    back for a retry, or marked as failed once its retries are used up
     """
     log.info(
         f"Processing event cleanup for company: {record.company}, "
@@ -790,16 +831,23 @@ def process_task_events_record(record: TaskEventsToDelete):
             f"scheduled {len(event_urls)} URLs for external deletion"
         )
     except Exception as ex:
-        # a single update, so that no record is left with its attempts used up and its
-        # status still created. The status is written only on giving up: writing
-        # created otherwise could overwrite the failed set by another instance.
-        # record.retry_count is the value read when the record was fetched, hence + 1
+        # one update, not two: a crash between them would leave a record with
+        # retry_count at the limit and the status still created, which the selection
+        # query skips. The record is held by this worker's claim, so the status is
+        # written on every failure: back to created for a retry, or failed on giving
+        # up. record.retry_count is the value read when the record was claimed, hence
+        # the + 1
         give_up = record.retry_count + 1 >= max_retries
         record.update(
-            **({"status": TaskEventsDeleteStatus.failed} if give_up else {}),
+            status=(
+                TaskEventsDeleteStatus.failed
+                if give_up
+                else TaskEventsDeleteStatus.created
+            ),
             inc__retry_count=1,
             last_failure_time=datetime.utcnow(),
             last_failure_reason=str(ex),
+            unset__processing_since=1,
         )
         if give_up:
             log.error(
