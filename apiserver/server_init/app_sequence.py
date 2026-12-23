@@ -69,7 +69,9 @@ class AppSequence:
     def _get_db_instance_key() -> str:
         """build a key that uniquely identifies specific mongo instance"""
         hosts_string = ";".join(sorted(db.get_hosts()))
-        return "db_init_" + md5(hosts_string.encode()).hexdigest()
+        return (
+            "db_init_" + md5(hosts_string.encode(), usedforsecurity=False).hexdigest()
+        )
 
     def _init_dbs(self):
         db.initialize()

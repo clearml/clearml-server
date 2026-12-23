@@ -10,7 +10,7 @@ def _get_ids():
         return
 
     return {
-        hashlib.md5(f"{user.username}:{user.password}".encode()).hexdigest(): user.id
+        hashlib.md5(f"{user.username}:{user.password}".encode(), usedforsecurity=False).hexdigest(): user.id
         for user in FixedUser.from_config()
     }
 

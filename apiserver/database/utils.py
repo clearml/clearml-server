@@ -181,7 +181,7 @@ def id():
 
 def hash_field_name(s):
     """ Hash field name into a unique safe string """
-    return hashlib.md5(s.encode()).hexdigest()
+    return hashlib.md5(s.encode(), usedforsecurity=False).hexdigest()
 
 
 def merge_dicts(*dicts):

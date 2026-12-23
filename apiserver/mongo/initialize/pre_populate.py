@@ -244,7 +244,7 @@ class PrePopulate:
                 experiments=experiments, projects=projects_, task_statuses=task_statuses
             )
 
-            hash_ = hashlib.md5()
+            hash_ = hashlib.md5(usedforsecurity=False)
             if metadata:
                 meta_str = json.dumps(metadata)
                 hash_.update(meta_str.encode())
@@ -396,7 +396,7 @@ class PrePopulate:
 
     @classmethod
     def upgrade_zip(cls, filename) -> Sequence:
-        hash_ = hashlib.md5()
+        hash_ = hashlib.md5(usedforsecurity=False)
         task_file = cls._get_base_filename(cls.task_cls) + ".json"
         temp_file = Path("temp.zip")
         file = Path(filename)

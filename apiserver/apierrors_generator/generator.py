@@ -81,7 +81,7 @@ class Generator(object):
 
     def _calc_digest(self, data):
         data = json.dumps(self._key_to_str(data), sort_keys=True)
-        return hashlib.md5(data.encode("utf8")).hexdigest()
+        return hashlib.md5(data.encode("utf8"), usedforsecurity=False).hexdigest()
 
     def make_errors(self, errors):
         digest = None
