@@ -7,7 +7,7 @@ boto3-stubs[s3]>=1.26
 clearml>=1.10.3
 clearml-agent>=1.5.2
 dpath>=1.4.2,<2.0
-elasticsearch==8.17.0
+elasticsearch==8.19.3
 fastjsonschema>=2.8
 flask-compress>=1.23
 flask-cors>=3.0.5
