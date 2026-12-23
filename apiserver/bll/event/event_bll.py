@@ -25,6 +25,8 @@ from apiserver.bll.event.event_common import (
     uncompress_plot,
     get_max_metric_and_variant_counts,
     PlotFields,
+    EventsCutoff,
+    get_task_events_query,
 )
 from apiserver.bll.event.events_iterator import EventsIterator, TaskEventsResult
 from apiserver.bll.event.history_debug_image_iterator import HistoryDebugImageIterator
@@ -749,7 +751,11 @@ class EventBLL(object):
         return events, total_events, next_scroll_id
 
     def get_debug_image_urls(
-        self, company_id: str, task_ids: Sequence[str], after_key: dict = None
+        self,
+        company_id: str,
+        task_ids: Sequence[str],
+        after_key: dict = None,
+        cutoff: EventsCutoff = None,
     ) -> Tuple[Sequence[str], Optional[dict]]:
         if not task_ids or check_empty_data(
             self.es, company_id, EventType.metrics_image
@@ -770,7 +776,7 @@ class EventBLL(object):
             "query": {
                 "bool": {
                     "must": [
-                        {"terms": {"task": task_ids}},
+                        get_task_events_query(task_ids, cutoff),
                         {"exists": {"field": "url"}},
                     ]
                 }
@@ -790,7 +796,11 @@ class EventBLL(object):
         return [bucket["key"]["url"] for bucket in res["buckets"]], res.get("after_key")
 
     def get_plot_image_urls(
-        self, company_id: str, task_ids: Sequence[str], scroll_id: Optional[str]
+        self,
+        company_id: str,
+        task_ids: Sequence[str],
+        scroll_id: Optional[str],
+        cutoff: EventsCutoff = None,
     ) -> Tuple[Sequence[dict], Optional[str]]:
         if (
             scroll_id == self.empty_scroll
@@ -811,7 +821,7 @@ class EventBLL(object):
                 "query": {
                     "bool": {
                         "must": [
-                            {"terms": {"task": task_ids}},
+                            get_task_events_query(task_ids, cutoff),
                             {"exists": {"field": PlotFields.source_urls}},
                         ]
                     }
@@ -1303,12 +1313,14 @@ class EventBLL(object):
         model=False,
         *,
         entity_deleted: bool = False,
+        cutoff: EventsCutoff = None,
     ):
         """
         Delete task events. No check is done for tasks write access
         so it should be checked by the calling code
         entity_deleted: the task or model itself is being deleted, so its events cannot be
         read anymore and the indices are never refreshed for them
+        cutoff: if passed, only the events that it does not exclude are deleted
         Return the number of deleted events, or the number of events being deleted if the
         deletion was too large to wait for and was scheduled instead. None if it was
         scheduled without being counted, or because the count failed
@@ -1332,6 +1344,7 @@ class EventBLL(object):
                             event_type=EventType.all,
                             company_id=company_id,
                             task_ids=tasks,
+                            cutoff=cutoff,
                         )
                         for tasks in chunked_iter(task_ids, 100)
                     )
@@ -1351,7 +1364,7 @@ class EventBLL(object):
             # all run in ES at once, so it goes out in as few calls as possible
             batch_size = self._scheduled_delete_batch_size() if async_delete else 100
             for tasks in chunked_iter(task_ids, batch_size):
-                es_req = {"query": {"terms": {"task": tasks}}}
+                es_req = {"query": get_task_events_query(tasks, cutoff)}
                 es_res = delete_company_events(
                     es=self.es,
                     company_id=company_id,

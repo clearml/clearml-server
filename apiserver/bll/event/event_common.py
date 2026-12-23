@@ -1,15 +1,17 @@
 import base64
 import zlib
+from datetime import datetime
 from enum import Enum
-from typing import Union, Sequence, Mapping, Tuple, Optional
+from typing import Union, Sequence, Mapping, Tuple, Optional, FrozenSet
 
+import attr
 from boltons.typeutils import classproperty
 from elasticsearch import Elasticsearch
 
 from apiserver.config_repo import config
 from apiserver.database.errors import translate_errors_context
 from apiserver.database.model.task.task import Task
-from apiserver.es_factory import by_query_client
+from apiserver.es_factory import by_query_client, es_factory
 from apiserver.utilities.dicts import nested_get
 
 
@@ -110,6 +112,56 @@ def count_company_events(
 ) -> dict:
     es_index = get_index_name(company_id, event_type.value)
     return es.count(index=es_index, body=body, **kwargs)
+
+
+@attr.s(auto_attribs=True, frozen=True)
+class EventsCutoff:
+    """
+    Limits the events of the entities in entity_ids by their @timestamp, the time the
+    server wrote them: only the events written up to time, or the ones written after it
+    if after is set. The events of the other entities are not limited
+    """
+
+    entity_ids: FrozenSet[str] = attr.ib(converter=frozenset)
+    time: datetime
+    after: bool = False
+
+
+def get_task_events_query(
+    task_ids: Sequence[str], cutoff: Optional[EventsCutoff] = None
+) -> dict:
+    """
+    The query of the events of task_ids, limited by the cutoff if passed. Without
+    the cutoff, or if none of task_ids is limited by it, it is a plain terms query
+    """
+    tasks_query = {"terms": {"task": task_ids}}
+    if not cutoff:
+        return tasks_query
+
+    limited = [t for t in task_ids if t in cutoff.entity_ids]
+    if not limited:
+        return tasks_query
+
+    written_after = {
+        "range": {"@timestamp": {"gt": es_factory.es_timestamp(cutoff.time)}}
+    }
+    limited_query = {"bool": {"filter": [{"terms": {"task": limited}}]}}
+    if cutoff.after:
+        limited_query["bool"]["filter"].append(written_after)
+    else:
+        # must_not rather than lte, so that an event without @timestamp counts as
+        # written before the cutoff
+        limited_query["bool"]["must_not"] = [written_after]
+    unlimited = [t for t in task_ids if t not in cutoff.entity_ids]
+    if not unlimited:
+        return limited_query
+
+    return {
+        "bool": {
+            "should": [{"terms": {"task": unlimited}}, limited_query],
+            "minimum_should_match": 1,
+        }
+    }
 
 
 def get_max_metric_and_variant_counts(

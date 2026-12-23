@@ -21,8 +21,10 @@ class TaskEventsDeleteStatus(StrEnum):
 class TaskEventsToDelete(AttributedDocument):
     """
     Represents a pending async task for collecting event URLs and deleting
-    events from ES. Created during task/project/model deletion and processed by
-    the async_urls_delete worker.
+    events from ES. Created during task/project/model deletion and task reset and
+    processed by the async_urls_delete worker. For the entities that still exist
+    when it is processed (reset tasks) only the events written up to `created` are
+    deleted.
     """
 
     meta = {
