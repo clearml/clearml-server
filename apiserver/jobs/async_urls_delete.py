@@ -1041,6 +1041,30 @@ def retry_events_deletion(
 # asking ES about a task needs the monitor cluster privilege. Without it nothing changes
 # until the operator grants it, so the error is logged once per process
 _es_task_forbidden_logged = False
+# how much longer than its size at the throttled rate implies a deletion that cannot be
+# asked about is taken to run, on top of one poll interval. The rate is an upper bound, a
+# loaded cluster deletes slower
+unwatched_deletion_margin = 0.5
+
+
+def unwatched_deletion_end(record: TaskEventsToDelete) -> Optional[datetime]:
+    """
+    When a deletion that ES does not let us ask about is taken to have finished: the
+    time its counted events take at services.events.max_async_deleted_events_per_sec,
+    plus unwatched_deletion_margin of that and one poll interval, from its start. Until
+    then its record keeps its place under the ceiling of its size, so that the pace of
+    the deletions holds without the watch. None when that cannot be told - the size is
+    not known or the deletion is not throttled - and the record is then released at once
+    """
+    rate = config.get("services.events.max_async_deleted_events_per_sec", 1000)
+    if not (rate and rate > 0 and record.es_task_events and record.es_task_started):
+        return None
+    expected = timedelta(seconds=record.es_task_events / rate)
+    return (
+        record.es_task_started
+        + expected * (1 + unwatched_deletion_margin)
+        + es_task_poll_interval
+    )
 
 
 def poll_events_deletion(
@@ -1075,18 +1099,30 @@ def poll_events_deletion(
             continue
         except AuthorizationException as ex:
             # ES with security enabled and a user without the monitor cluster privilege.
-            # Nothing changes until the operator grants it, so holding the record would
-            # only keep asking the same question for es_task_max_wait_sec. The deletion
-            # was started in ES and keeps running, so the record is released at its first
-            # poll, without confirming that the deletion finished
+            # Nothing changes until the operator grants it, so asking again would only
+            # repeat the same question for es_task_max_wait_sec. The deletion was started
+            # in ES and keeps running, so the record is held, counted as running, for as
+            # long as the deletion is expected to take, and then released without
+            # confirming that the deletion finished
             if not _es_task_forbidden_logged:
                 _es_task_forbidden_logged = True
                 log.error(
                     f"Not allowed to ask ES about the events deletions ({ex}): grant "
                     f"the monitor cluster privilege to the server's ES user. Until "
-                    f"then every deletion is started, but its record is released at "
-                    f"the first poll without confirming that the deletion finished"
+                    f"then every deletion is started and its record is released once "
+                    f"the time that its size takes at the configured rate has passed, "
+                    f"without confirming that the deletion finished"
                 )
+            end = unwatched_deletion_end(record)
+            if end and now < end:
+                # asked about again only at the expected end. The selection takes the
+                # record once es_task_checked is es_task_poll_interval old
+                record.update(
+                    es_task_checked=end - es_task_poll_interval,
+                    status=TaskEventsDeleteStatus.created,
+                    unset__processing_since=1,
+                )
+                return
             record.delete()
             if finished_ids is not None:
                 finished_ids.append(record.id)
