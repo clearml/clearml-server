@@ -16,7 +16,7 @@ from typing import (
 )
 
 import attr
-from boltons.iterutils import first, partition
+from boltons.iterutils import first, partition, research
 from dateutil.parser import parse as parse_datetime
 from mongoengine import Q, Document, ListField, StringField, IntField, QuerySet
 from pymongo.command_cursor import CommandCursor
@@ -492,6 +492,8 @@ class GetMixin(PropsMixin):
                     patterns=opts.fields or [], parameters=parameters
                 ).items():
                     if "._" in field or "_." in field:
+                        if research(data, lambda _, key, __: key == "$where"):
+                            raise errors.bad_request.ValidationError("$where clause is not allowed in query")
                         query &= RegexQ(__raw__={field: data})
                     else:
                         dict_query[field.replace(".", "__")] = data
