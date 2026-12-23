@@ -120,6 +120,8 @@ def print_records(query: Q, limit: int = None):
             f"retries={record.retry_count}  created={record.created}"
         )
         print(f"      {'models' if record.model else 'tasks'}: {record.entity_ids}")
+        if not record.collect_urls:
+            print("      events only, the event files are not to be deleted")
         if record.es_task_ids:
             print(f"      ES tasks: {record.es_task_ids}")
         if record.last_failure_reason:

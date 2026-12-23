@@ -11,6 +11,7 @@ from apiserver.bll.task.task_cleanup import (
     schedule_for_delete,
     schedule_task_events_for_delete,
     delete_task_events_and_collect_urls,
+    should_schedule_events_delete,
 )
 from apiserver.config_repo import config
 from apiserver.database.model import EntityVisibility
@@ -259,10 +260,6 @@ def _delete_tasks(
                 }
             )
 
-    async_events_collection = config.get(
-        "services.async_urls_delete.events_async", True
-    )
-
     # The tasks are deleted first, and the events only afterwards. Scheduling the
     # events deletion before it would make the intent durable in mongo while the
     # tasks are still there, so a failure of the delete below, or a crash before it,
@@ -271,16 +268,16 @@ def _delete_tasks(
     # deletion below fails, the tasks are already gone and nothing retries it
     deleted = tasks.delete()
 
-    # Events are ALWAYS deleted from ES. The async path is taken only when the
-    # external artifacts deletion was requested, and then the service collects and
-    # schedules the urls itself. Otherwise inline, with the heavy url collection
-    # scroll skipped unless the urls are actually needed: project.delete has no
+    # Events are ALWAYS deleted from ES, either by the service or inline - see
+    # should_schedule_events_delete for which. The heavy url collection scroll is
+    # skipped unless the urls are actually needed: project.delete has no
     # return_file_urls flag, so they are needed only when the artifacts are deleted
-    if delete_external_artifacts and async_events_collection:
+    if should_schedule_events_delete(task_ids, delete_external_artifacts):
         schedule_task_events_for_delete(
             company=company,
             user=user,
             entity_ids=task_ids,
+            collect_urls=delete_external_artifacts,
         )
     else:
         event_urls = delete_task_events_and_collect_urls(
@@ -356,20 +353,18 @@ def _delete_models(
         )
 
     urls = {m.uri for m in models if m.uri}
-    async_events_collection = config.get(
-        "services.async_urls_delete.events_async", True
-    )
 
     # See _delete_tasks above for the rationale, including why the models are
     # deleted before their events and not after
     deleted = models.delete()
 
-    if delete_external_artifacts and async_events_collection:
+    if should_schedule_events_delete(model_ids, delete_external_artifacts):
         schedule_task_events_for_delete(
             company=company,
             user=user,
             entity_ids=model_ids,
             model=True,
+            collect_urls=delete_external_artifacts,
         )
     else:
         event_urls = delete_task_events_and_collect_urls(

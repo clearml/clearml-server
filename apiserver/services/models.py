@@ -36,6 +36,7 @@ from apiserver.bll.task.task_cleanup import (
     schedule_for_delete,
     delete_task_events_and_collect_urls,
     schedule_task_events_for_delete,
+    should_schedule_events_delete,
 )
 from apiserver.bll.task.task_operations import publish_task
 from apiserver.bll.task.utils import get_task_with_write_access, deleted_prefix
@@ -583,9 +584,6 @@ def _delete_model_events(
     delete_external_artifacts = delete_external_artifacts and config.get(
         "services.async_urls_delete.enabled", True
     )
-    async_events_collection = config.get(
-        "services.async_urls_delete.events_async", True
-    )
 
     if delete_external_artifacts:
         model_urls = {m.uri for m in models if m.uri}
@@ -598,18 +596,18 @@ def _delete_model_events(
                 can_delete_folders=False,
             )
 
-    # Events are ALWAYS deleted from ES. Async path is reserved for
-    # the "we'll delete external artifacts" case — the worker
-    # unconditionally collects + schedules. Otherwise sync, with URL
-    # collection (the heavy ES scroll) gated on whether we actually
-    # need URLs. models.delete has no return_file_urls, so URLs are
-    # only needed when delete_external_artifacts is True.
-    if delete_external_artifacts and async_events_collection:
+    # Events are ALWAYS deleted from ES, either by the async_urls_delete
+    # service or inline — see should_schedule_events_delete for which.
+    # URL collection (the heavy ES scroll) is gated on whether we
+    # actually need URLs: models.delete has no return_file_urls, so
+    # URLs are only needed when delete_external_artifacts is True.
+    if should_schedule_events_delete(model_ids, delete_external_artifacts):
         schedule_task_events_for_delete(
             company=company_id,
             user=user_id,
             entity_ids=model_ids,
             model=True,
+            collect_urls=delete_external_artifacts,
         )
     else:
         event_urls = delete_task_events_and_collect_urls(

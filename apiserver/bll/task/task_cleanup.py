@@ -270,20 +270,46 @@ def schedule_for_delete(
     return processed_urls
 
 
+def should_schedule_events_delete(
+    entity_ids: Sequence[str], delete_external_artifacts: bool
+) -> bool:
+    """
+    Whether the events deletion of these entities is to be handed to the
+    async_urls_delete service instead of being done inline.
+
+    Two reasons to hand it over, and the second one is not about the urls at all: an
+    inline deletion of a large batch issues its delete_by_query calls in a single pass,
+    each throttled and all of them running at once. Through the service the batch is
+    split into records of max_entities_per_delete entities and the in flight ceiling of
+    the service applies.
+
+    Never when the service is turned off, whichever reason applies: nothing would come
+    back for a record that no worker is going to read
+    """
+    if not config.get("services.async_urls_delete.enabled", True) or not config.get(
+        "services.async_urls_delete.events_async", True
+    ):
+        return False
+
+    return delete_external_artifacts or len(entity_ids) > max_entities_per_delete
+
+
 def schedule_task_events_for_delete(
     company: str,
     user: str,
     entity_ids: Sequence[str],
     model: bool = False,
+    collect_urls: bool = True,
 ):
     """Schedule event collection and deletion to be performed async by
     the async_urls_delete service.
 
-    Only called when external-artifact deletion was requested for these
-    entities — the worker unconditionally collects event URLs (the
-    expensive ES scroll) and schedules them for downstream file
-    deletion. Callers that don't want external artifacts deleted should
-    use the sync path with `collect_urls=False` instead.
+    `collect_urls` says whether the worker is also to collect the event
+    urls (the expensive ES scroll) and schedule them for file deletion.
+    False when the caller did not ask for the external artifacts to be
+    deleted and this is queued only because the batch was too large to
+    delete inline: collecting there would delete files that the caller
+    asked to keep.
 
     The entities are split over several records of
     max_entities_per_delete, the same constant that bounds one
@@ -305,6 +331,7 @@ def schedule_task_events_for_delete(
             entity_ids=list(ids),
             model=model,
             created=now,
+            collect_urls=collect_urls,
         )
         for ids in chunked_iter(entity_ids, max_entities_per_delete)
     ]

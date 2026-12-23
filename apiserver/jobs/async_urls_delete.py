@@ -819,9 +819,10 @@ def start_events_deletion(record: TaskEventsToDelete) -> bool:
     deletion to ES, without waiting for it. Returns whether ES is now running a deletion
     for this record.
 
-    The queue is entered only when the original caller asked for the external artifacts
-    deletion, so the urls are always collected and always scheduled. The order is
-    deliberate: the urls live in the events, so they are made durable before the events
+    The urls are collected only for a record queued by a caller that asked for the
+    external artifacts deletion; a record queued only because the batch was too large
+    to delete inline has collect_urls unset and goes straight to the deletion. The
+    order is deliberate: the urls live in the events, so they are made durable before the events
     are gone. The other way round, a worker killed in between - or a failure in
     schedule_for_delete - leaves a record that on its next pass collects from an index
     whose events are already deleted, finds nothing, and the files are never removed.
@@ -851,7 +852,7 @@ def start_events_deletion(record: TaskEventsToDelete) -> bool:
             f"{len(gone)} deleted ones"
         )
 
-    if not record.urls_scheduled:
+    if record.collect_urls and not record.urls_scheduled:
         event_urls = collect_event_urls(record.company, record.entity_ids, cutoff)
 
         if event_urls:
@@ -871,8 +872,9 @@ def start_events_deletion(record: TaskEventsToDelete) -> bool:
             f"{record.entity_ids}"
         )
     else:
-        # the collection was done by an earlier pass, so the claim is renewed here
-        # instead - the branch above does it as part of recording the collection
+        # the collection was done by an earlier pass, or is not wanted, so the claim is
+        # renewed here instead - the branch above does it as part of recording the
+        # collection
         record.update(processing_since=datetime.utcnow())
 
     # stamped from here rather than from the start of the pass: the url collection above
@@ -1314,6 +1316,7 @@ def split_oversized_record(record: TaskEventsToDelete) -> TaskEventsToDelete:
                 model=record.model,
                 # the time the events of the entities that still exist are deleted up to
                 created=record.created,
+                collect_urls=record.collect_urls,
                 # the collection was over every entity of the original record, so the
                 # slices inherit it rather than scrolling for their own urls again
                 urls_scheduled=record.urls_scheduled,
