@@ -25,7 +25,7 @@ elif [[ ${SERVER_TYPE} == "apiserver" ]]; then
 
       export GUNICORN_CMD_ARGS=${CLEARML_GUNICORN_CMD_ARGS}
 
-      # Note: don't be tempted to "fix" $MAX_REQUESTS with "$MAX_REQUESTS" as this produces an empty arg which fucks up gunicorn
+      # Note: don't be tempted to "fix" $MAX_REQUESTS with "$MAX_REQUESTS" as this produces an empty arg which breaks gunicorn
       gunicorn \
         -w "${CLEARML_GUNICORN_WORKERS:-8}" \
         -t "${CLEARML_GUNICORN_TIMEOUT:-600}" --bind="${CLEARML_GUNICORN_BIND:-0.0.0.0:8008}" \
