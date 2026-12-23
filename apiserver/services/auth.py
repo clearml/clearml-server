@@ -93,7 +93,7 @@ def validate_token_endpoint(call: APICall, _, __):
             company=token.identity.company,
         )
     except Exception as e:
-        call.result.data_model = ValidateResponse(valid=False, msg=e.args[0])
+        call.result.data_model = ValidateResponse(valid=False, msg=str(e))
 
 
 @endpoint(

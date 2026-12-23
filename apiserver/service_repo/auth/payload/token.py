@@ -100,13 +100,13 @@ class Token(Payload):
         try:
             token = Token.from_dict(decoded)
             assert isinstance(token, Token)
-            if not token.identity:
-                raise errors.unauthorized.InvalidToken("token missing identity")
-            return token
         except Exception as e:
             raise errors.unauthorized.InvalidToken(
-                "failed parsing token", reason=e.args[0]
+                "failed parsing token", reason=str(e) or type(e).__name__
             )
+        if not token.identity:
+            raise errors.unauthorized.InvalidToken("token missing identity")
+        return token
 
     @classmethod
     def create_encoded_token(
