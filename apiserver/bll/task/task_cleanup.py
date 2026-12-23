@@ -389,7 +389,9 @@ def verify_task_children_and_ouptuts(
 
     if task.models and task.models.output:
         model_ids = [m.model for m in task.models.output]
-        for output_model in Model.objects(id__in=model_ids).only(*model_fields):
+        for output_model in Model.objects(id__in=model_ids, company=company).only(
+            *model_fields
+        ):
             if output_model.ready:
                 if not force:
                     raise errors.bad_request.TaskCannotBeDeleted(

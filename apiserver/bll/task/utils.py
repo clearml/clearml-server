@@ -24,6 +24,7 @@ task_running_statuses = [TaskStatus.queued, TaskStatus.in_progress]
 @typed_attrs
 class ChangeStatusRequest(object):
     task = attr.ib(type=Task)
+    company = attr.ib(type=str)
     new_status = attr.ib(
         type=six.string_types, validator=attr.validators.in_(valid_statuses)
     )
@@ -66,9 +67,9 @@ class ChangeStatusRequest(object):
             # atomic change of task status by querying the task with the EXPECTED status before modifying it
             params = fields.copy()
             params.update(control)
-            updated = Task.objects(id=self.task.id, status=current_status).update(
-                **params
-            )
+            updated = Task.objects(
+                id=self.task.id, company=self.company, status=current_status
+            ).update(**params)
 
         if not updated:
             # failed to change status (someone else beat us to it?)

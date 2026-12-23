@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Collection, Sequence, Tuple, Optional, Dict, Any, List
+from typing import Collection, Sequence, Tuple, Optional, Dict, Any, List, Set
 
 import six
 from mongoengine import Q
@@ -177,6 +177,24 @@ class TaskBLL:
             raise errors.bad_request.InvalidModelId(models=missing)
 
         return
+
+    @staticmethod
+    def validate_no_foreign_models(company_id: str, model_ids: Set[str]):
+        """
+        Reject references to another company's (non public) models. A task's model
+        references are later resolved by id without a company constraint (the
+        reference join), so such a reference would expose the foreign model. Ids of
+        models that do not exist are allowed, as before (callers rely on it). The
+        differing response reveals that a guessed id exists, which is negligible
+        given the random 32-hex model ids.
+        """
+        foreign = list(
+            Model.objects(id__in=list(model_ids), company__nin=[company_id, ""]).scalar(
+                "id"
+            )
+        )
+        if foreign:
+            raise errors.bad_request.InvalidModelId(models=foreign)
 
     task_script_stripped_fields = set(
         [f for f, v in get_fields_attr(Script, "strip").items() if v]
@@ -413,6 +431,11 @@ class TaskBLL:
 
         if validate_models:
             cls.validate_input_models(task)
+            if task.models and task.models.output:
+                cls.validate_no_foreign_models(
+                    company_id=task.company,
+                    model_ids={m.model for m in task.models.output},
+                )
 
     @staticmethod
     def set_last_update(
@@ -554,6 +577,7 @@ class TaskBLL:
 
         return ChangeStatusRequest(
             task=task,
+            company=company_id,
             new_status=new_status or task.enqueue_status or TaskStatus.created,
             status_reason=status_reason,
             status_message=status_message,

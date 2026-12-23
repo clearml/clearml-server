@@ -3,6 +3,9 @@ from typing import Sequence, Optional
 
 from packaging.version import parse
 
+from apiserver.apierrors import errors
+from apiserver.config_repo import config
+from apiserver.tests.api_client import APIClient
 from apiserver.tests.automated import TestService
 
 
@@ -65,6 +68,40 @@ class TestTaskModels(TestService):
         )
         self.assertEqual(res.updated, 1)
         self.assertModels(task, [], output_models[1:])
+
+    def test_foreign_model_reference(self):
+        """
+        A task cannot reference another company's model, as either an input or an
+        output model. The foreign part requires user_other_company... credentials
+        of a user in another company in the config
+        """
+        task_id = self.new_task()
+
+        # the caller's own models are accepted
+        own_model = self.new_model("own model")
+        for model_type in ("input", "output"):
+            self.api.tasks.add_or_update_model(
+                task=task_id, name="own", type=model_type, model=own_model
+            )
+
+        api_key = config.get("apiclient.user_other_company", None)
+        secret_key = config.get("apiclient.user_other_company_secret", None)
+        if not (api_key and secret_key):
+            self.skipTest("no credentials of a user in another company")
+        other_client = APIClient(
+            api_key=api_key, secret_key=secret_key, base_url=self.api.base_url
+        )
+        foreign_model = self.new_model("foreign model", client=other_client)
+        for model_type in ("input", "output"):
+            with self.api.raises(errors.bad_request.InvalidModelId):
+                self.api.tasks.add_or_update_model(
+                    task=task_id, name="foreign", type=model_type, model=foreign_model
+                )
+            with self.api.raises(errors.bad_request.InvalidModelId):
+                self.api.tasks.edit(
+                    task=task_id,
+                    models={model_type: [{"name": "foreign", "model": foreign_model}]},
+                )
 
     def assertModels(
         self, task_id: str, input_models: Sequence[dict], output_models: Sequence[dict],
