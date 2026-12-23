@@ -50,15 +50,17 @@ def authorize_token(jwt_token, service, action, call):
     except jwt.exceptions.InvalidKeyError as ex:
         log_error("Failed parsing token.")
         raise errors.unauthorized.InvalidToken(
-            "jwt invalid key error", reason=ex.args[0]
+            "jwt invalid key error", reason=str(ex) or type(ex).__name__
         )
     except jwt.InvalidTokenError as ex:
         log_error("Failed parsing token.")
-        raise errors.unauthorized.InvalidToken("invalid jwt token", reason=ex.args[0])
-    except ValueError as ex:
-        log_error(f"Failed while processing token: {str(ex.args[0])}.")
         raise errors.unauthorized.InvalidToken(
-            "failed processing token", reason=ex.args[0]
+            "invalid jwt token", reason=str(ex) or type(ex).__name__
+        )
+    except ValueError as ex:
+        log_error(f"Failed while processing token: {ex}.")
+        raise errors.unauthorized.InvalidToken(
+            "failed processing token", reason=str(ex) or type(ex).__name__
         )
     except Exception:
         log_error("Failed processing token.")
