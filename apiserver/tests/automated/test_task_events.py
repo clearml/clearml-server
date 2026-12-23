@@ -857,7 +857,11 @@ class TestTaskEvents(TestService):
             {e["plot_str"] for e in (event, event1)}, {p.plot_str for p in plots}
         )
 
-        self.api.tasks.reset(task=task)
+        # delete_external_artifacts=False keeps the events deletion inline: with it set
+        # the deletion is handed to the async_urls_delete service, so the plots would
+        # still be there when reset returns and the assertion below would depend on that
+        # service running
+        self.api.tasks.reset(task=task, delete_external_artifacts=False)
         plots = self.api.events.get_task_plots(task=task).plots
         self.assertEqual(len(plots), 0)
 

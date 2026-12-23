@@ -264,9 +264,9 @@ def delete_task_events_and_collect_urls(
 ) -> Set[str]:
     """Always deletes events from ES (cheap bulk delete-by-query).
     Only scrolls debug-image + plot events to collect their URLs when
-    `collect_urls=True` — the scroll is the heavy step, skip it
-    whenever no caller needs the result (i.e. neither external-artifact
-    deletion nor return_file_urls is requested).
+    `collect_urls=True` - the scroll is the heavy step, and its only consumer is the
+    scheduling of those urls for deletion, so skip it whenever the external artifacts
+    are not going to be deleted. The urls are never returned to the api caller.
 
     Returns the collected URL set, or an empty set when collect_urls
     is False.
