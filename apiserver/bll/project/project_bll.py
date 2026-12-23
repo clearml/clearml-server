@@ -51,6 +51,51 @@ pipelines_project_name = ".pipelines"
 reports_tag = "reports"
 dataset_tag = "dataset"
 pipeline_tag = "pipeline"
+# The projects page stats aggregations on tasks and models match on the company and
+# project without the numeric collation. Left to itself the planner may choose
+# a multikey (company, project, tags) index and read every tag of every entity.
+# This plain index reads one key per entity and also serves the users filter
+project_stats_hint = {"company": 1, "project": 1, "user": 1}
+# the conditions that no index on their field can bound: exclusions and emptiness
+_non_bounding_operators = ("$nin", "$not", "$size")
+
+
+def _requires_field_values(condition) -> bool:
+    """
+    Whether the match condition requires certain values of a field other than
+    the hinted ones, like the system tag "pipeline" or a tag filter.
+    An $or requires them only if each of its branches does
+    """
+    if isinstance(condition, list):
+        return any(_requires_field_values(c) for c in condition)
+    if not isinstance(condition, dict):
+        return True
+
+    for key, value in condition.items():
+        if key in project_stats_hint or key in _non_bounding_operators:
+            continue
+        if key == "$or":
+            if all(_requires_field_values(branch) for branch in value):
+                return True
+        elif key == "$and":
+            if _requires_field_values(value):
+                return True
+        elif key.startswith("$") or _requires_field_values(value):
+            return True
+
+    return False
+
+
+def stats_aggregate_kwargs(pipeline: Sequence[dict]) -> dict:
+    """
+    The hint for a task or model stats pipeline that starts with the $match.
+    A match that requires certain values of any other field (like tags, system
+    tags or type) is left to the planner, since an index on that field may bound
+    it far better than the hint
+    """
+    if _requires_field_values(pipeline[0]["$match"]):
+        return {}
+    return {"hint": project_stats_hint}
 
 
 class ProjectBLL:
@@ -717,7 +762,9 @@ class ProjectBLL:
 
         runtime = {
             result["_id"]: {k: v for k, v in result.items() if k != "_id"}
-            for result in Task.aggregate(runtime_pipeline)
+            for result in Task.aggregate(
+                runtime_pipeline, **stats_aggregate_kwargs(runtime_pipeline)
+            )
         }
 
         def sum_runtime(
@@ -1166,11 +1213,15 @@ class ProjectBLL:
             {"$group": {"_id": "$project", "count": {"$sum": 1}}},
         ]
 
-        def get_agrregate_res(cls_: Type[AttributedDocument]) -> dict:
-            return {data["_id"]: data["count"] for data in cls_.aggregate(pipeline)}
+        def get_agrregate_res(cls_: Type[AttributedDocument], **kwargs) -> dict:
+            return {
+                data["_id"]: data["count"]
+                for data in cls_.aggregate(pipeline, **kwargs)
+            }
 
-        tasks = get_agrregate_res(Task)
-        models = get_agrregate_res(Model)
+        stats_kwargs = stats_aggregate_kwargs(pipeline)
+        tasks = get_agrregate_res(Task, **stats_kwargs)
+        models = get_agrregate_res(Model, **stats_kwargs)
         return {
             pid: {"own_tasks": tasks.get(pid, 0), "own_models": models.get(pid, 0)}
             for pid in project_ids
