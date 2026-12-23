@@ -1,4 +1,5 @@
 from typing import Tuple
+from uuid import uuid4
 
 from apiserver.apierrors import errors
 from apiserver.tests.automated import TestService
@@ -79,6 +80,32 @@ class TestPipelines(TestService):
         self.assertEqual({r.id for r in res.succeeded}, set(pipeline_tasks))
         tasks = self.api.tasks.get_all_ex(project=project).tasks
         self.assertEqual([task], [t.id for t in tasks])
+
+
+    def test_start_in_project(self):
+        queue = self.api.queues.get_default().id
+        task_name = "pipelines test"
+        project, task = self._temp_project_and_task(name=task_name)
+        # make sure that ./pipelines is added to the project name if missing
+        new_project_name = f"pipelines test: {uuid4().hex}"
+        res = self.api.pipelines.check_new_run(task=task, new_project_name=new_project_name)
+        self.assertIsNone(res.existing_project)
+        res = self.api.pipelines.start_pipeline(task=task, queue=queue, new_project_name=new_project_name)
+        expected_project_name = new_project_name + "/.pipelines/" + task_name
+        self.assertEqual(expected_project_name, res.new_project.name)
+        project = self.api.projects.get_by_id(project=res.new_project.id).project
+        self.assertEqual(expected_project_name, project.name)
+        self.assertEqual(set(project.system_tags), {"hidden", "pipeline"})
+
+        # no need to create a new project
+        res = self.api.pipelines.check_new_run(task=task, new_project_name=new_project_name)
+        self.assertEqual(expected_project_name, res.existing_project.name)
+        res = self.api.pipelines.start_pipeline(task=task, queue=queue, new_project_name=new_project_name)
+        self.assertEqual(expected_project_name, res.new_project.name)
+
+        # cannot create a pipeline under another pipeline
+        with self.api.raises(errors.bad_request.ProjectAlreadyPipeline):
+            self.api.pipelines.start_pipeline(task=task, queue=queue, new_project_name=expected_project_name)
 
     def test_start_pipeline(self):
         queue = self.api.queues.get_default().id

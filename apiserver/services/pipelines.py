@@ -1,17 +1,22 @@
 import re
 from functools import partial
+from typing import Sequence
 
-from apiserver.apierrors.errors.bad_request import CannotRemoveAllRuns
+from apiserver.apierrors import errors
 from apiserver.apimodels.pipelines import (
     StartPipelineRequest,
     DeleteRunsRequest,
+    CheckNewRunRequest,
 )
 from apiserver.bll.organization import OrgBLL
 from apiserver.bll.project import ProjectBLL
+from apiserver.bll.project.project_bll import pipelines_project_name, pipeline_tag
+from apiserver.bll.project.sub_projects import _get_writable_project_from_name
 from apiserver.bll.queue import QueueBLL
 from apiserver.bll.task import TaskBLL
 from apiserver.bll.task.task_operations import enqueue_task, delete_task
 from apiserver.bll.util import run_batch_operation
+from apiserver.database.model import EntityVisibility
 from apiserver.database.model.project import Project
 from apiserver.database.model.task.task import Task, TaskType
 from apiserver.service_repo import APICall, endpoint
@@ -24,7 +29,7 @@ task_bll = TaskBLL()
 queue_bll = QueueBLL()
 
 
-def _update_task_name(task: Task):
+def _update_task_name(task: Task, version: int):
     if not task or not task.project:
         return
 
@@ -34,10 +39,11 @@ def _update_task_name(task: Task):
 
     _, _, name_prefix = project.name.rpartition("/")
     name_mask = re.compile(rf"{re.escape(name_prefix)}( #\d+)?$")
-    count = Task.objects(
-        project=task.project, system_tags__in=["pipeline"], name=name_mask
-    ).count()
-    new_name = f"{name_prefix} #{count}" if count > 0 else name_prefix
+    if not version:
+        version = Task.objects(
+            project=task.project, system_tags__in=["pipeline"], name=name_mask
+        ).count()
+    new_name = f"{name_prefix} #{version}" if version > 0 else name_prefix
     task.update(name=new_name)
 
 
@@ -47,7 +53,7 @@ def delete_runs(call: APICall, company_id: str, request: DeleteRunsRequest):
         Task.objects(project=request.project, type=TaskType.controller).scalar("id")
     )
     if not existing_runs.difference(request.ids):
-        raise CannotRemoveAllRuns(project=request.project)
+        raise errors.bad_request.CannotRemoveAllRuns(project=request.project)
 
     # make sure that only controller tasks are deleted
     ids = existing_runs.intersection(request.ids)
@@ -91,6 +97,69 @@ def delete_runs(call: APICall, company_id: str, request: DeleteRunsRequest):
     call.result.data = dict(succeeded=succeeded, failed=failures)
 
 
+def _validate_controller_task(
+    company: str, task: str, only_fields: Sequence[str] = None
+) -> Task:
+    controller_task = (
+        Task.objects(company__in=[company, "", None], id=task, type=TaskType.controller)
+        .only(*only_fields)
+        .first()
+    )
+    if not controller_task:
+        raise errors.bad_request.InvalidTaskId(
+            "Invalid pipeline controller task", task=task
+        )
+
+    return controller_task
+
+
+def _get_target_project_name(company: str, project_name: str, pipeline_name: str, task_name: str) -> str:
+    """
+    Check the following requirements:
+    1. The project is writable by the calling user
+    2. The project is not a pipeline project
+    If all the above requirements met then return the pipeline project name under the passed project
+    """
+    _get_writable_project_from_name(
+        company=company,
+        name=project_name,
+        _only=["id"],
+    )
+    if f"/{pipelines_project_name}/" in project_name:
+        raise errors.bad_request.ProjectAlreadyPipeline(project_name=project_name)
+
+    target_project_name = project_name.rstrip("/")
+    if not target_project_name.endswith(pipelines_project_name):
+        target_project_name += "/" + pipelines_project_name
+
+    return target_project_name + "/" + (pipeline_name or task_name)
+
+
+@endpoint("pipelines.check_new_run")
+def check_new_run(call: APICall, company: str, request: CheckNewRunRequest):
+    controller_task = _validate_controller_task(
+        company=company, task=request.task, only_fields=["name"]
+    )
+    target_project_name = _get_target_project_name(
+        company=company,
+        project_name=request.new_project_name,
+        pipeline_name=request.new_pipeline_name,
+        task_name=controller_task.name,
+    )
+    existing_project = (
+        Project.objects(company=company, name=target_project_name)
+        .only("id", "name")
+        .first()
+    )
+    call.result.data = {
+        "existing_project": (
+            {"id": existing_project.id, "name": existing_project.name}
+            if existing_project
+            else None
+        )
+    }
+
+
 @endpoint("pipelines.start_pipeline")
 def start_pipeline(call: APICall, company_id: str, request: StartPipelineRequest):
     hyperparams = None
@@ -106,14 +175,31 @@ def start_pipeline(call: APICall, company_id: str, request: StartPipelineRequest
             }
         }
 
-    task, _ = task_bll.clone_task(
+    controller_task = _validate_controller_task(
+        company=company_id, task=request.task, only_fields=["name"]
+    )
+
+    target_project_name = None
+    new_project_system_tags = None
+    if request.new_project_name:
+        target_project_name = _get_target_project_name(
+            company=company_id,
+            project_name=request.new_project_name,
+            pipeline_name=request.new_pipeline_name,
+            task_name=controller_task.name,
+        )
+        new_project_system_tags = [EntityVisibility.hidden.value, pipeline_tag]
+
+    task, new_project = task_bll.clone_task(
         company_id=company_id,
         user_id=call.identity.user,
         task_id=request.task,
         hyperparams_overrides=hyperparams,
+        new_project_name=target_project_name,
+        new_project_system_tags=new_project_system_tags,
     )
 
-    _update_task_name(task)
+    _update_task_name(task, request.new_pipeline_version)
 
     queued, res = enqueue_task(
         task_id=task.id,
@@ -128,6 +214,9 @@ def start_pipeline(call: APICall, company_id: str, request: StartPipelineRequest
         res_queue = nested_get(res, ("fields", "execution.queue"))
         if res_queue:
             extra["queue_watched"] = queue_bll.check_for_workers(company_id, res_queue)
+
+    if new_project:
+        extra["new_project"] = new_project
 
     call.result.data = dict(
         pipeline=task.id,
