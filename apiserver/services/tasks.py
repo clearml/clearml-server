@@ -191,6 +191,7 @@ def set_task_status_from_call(
     force = request.force
     return ChangeStatusRequest(
         task=task,
+        company=company_id,
         new_status=new_status or task.status,
         status_reason=status_reason,
         status_message=status_message,
@@ -1592,6 +1593,7 @@ def add_or_update_model(call: APICall, company_id: str, request: AddUpdateModelR
     get_task_for_update(
         company_id=company_id, task_id=request.task, force=True, identity=call.identity
     )
+    TaskBLL.validate_no_foreign_models(company_id=company_id, model_ids={request.model})
 
     models_field = f"models__{request.type}"
     model = ModelItem(

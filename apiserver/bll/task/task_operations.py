@@ -250,6 +250,7 @@ def enqueue_task(
         before_enqueue_status = task.enqueue_status
     res = ChangeStatusRequest(
         task=task,
+        company=company_id,
         new_status=TaskStatus.queued,
         status_reason=status_reason,
         status_message=status_message,
@@ -263,6 +264,7 @@ def enqueue_task(
         # failed enqueueing, revert to previous state
         ChangeStatusRequest(
             task=task,
+            company=company_id,
             current_status_override=TaskStatus.queued,
             new_status=task.status,
             force=True,
@@ -459,6 +461,7 @@ def reset_task(
 
     res = ChangeStatusRequest(
         task=task,
+        company=company_id,
         new_status=TaskStatus.created,
         force=force,
         status_reason="reset",
@@ -508,6 +511,7 @@ def publish_task(
         # set task status to published, and update (or set) it's new output (view and models)
         return ChangeStatusRequest(
             task=task,
+            company=company_id,
             new_status=TaskStatus.published,
             force=force,
             status_reason=status_reason,
@@ -594,6 +598,7 @@ def stop_task(
 
         return ChangeStatusRequest(
             task=task_,
+            company=company_id,
             new_status=new_status,
             status_reason=status_reason,
             status_message=status_message,

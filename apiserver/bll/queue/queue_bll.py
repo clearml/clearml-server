@@ -186,6 +186,7 @@ class QueueBLL(object):
                 tasks.append(task.id)
                 ChangeStatusRequest(
                     task=task,
+                    company=company_id,
                     new_status=task.enqueue_status or TaskStatus.created,
                     status_reason=reason,
                     status_message="",

@@ -349,6 +349,7 @@ def publish(call: APICall, company_id, request: PublishReportRequest):
     )
     updates = ChangeStatusRequest(
         task=task,
+        company=company_id,
         new_status=TaskStatus.published,
         force=True,
         status_reason="",
