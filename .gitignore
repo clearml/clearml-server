@@ -10,6 +10,7 @@ __pycache__
 test-reports
 .pytest_cache
 venv
+.venv
 *.noseids
 *.egg-info
 .cache
