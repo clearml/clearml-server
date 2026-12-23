@@ -7,15 +7,14 @@ from apiserver.tests.automated import TestService
 
 class TestPipelines(TestService):
     task_hyperparams = {
-        "properties":
-            {
-                "version": {
-                    "section": "properties",
-                    "name": "version",
-                    "type": "str",
-                    "value": "3.2"
-                }
+        "properties": {
+            "version": {
+                "section": "properties",
+                "name": "version",
+                "type": "str",
+                "value": "3.2",
             }
+        }
     }
 
     def test_controller_operations(self):
@@ -27,7 +26,7 @@ class TestPipelines(TestService):
                 project=project,
                 type="training",
                 system_tags=["pipeline"],
-                parent=task
+                parent=task,
             ).id
             for i in range(2)
         ]
@@ -46,10 +45,14 @@ class TestPipelines(TestService):
 
         # archive/unarchive
         self.api.tasks.archive(tasks=[task], include_pipeline_steps=True)
-        res = self.api.tasks.get_all_ex(id=ids, search_hidden=True, system_tags=["-archived"])
+        res = self.api.tasks.get_all_ex(
+            id=ids, search_hidden=True, system_tags=["-archived"]
+        )
         self.assertEqual(len(res.tasks), 0)
         self.api.tasks.unarchive_many(ids=[task], include_pipeline_steps=True)
-        res = self.api.tasks.get_all_ex(id=ids, search_hidden=True, system_tags=["-archived"])
+        res = self.api.tasks.get_all_ex(
+            id=ids, search_hidden=True, system_tags=["-archived"]
+        )
         self.assertEqual(len(res.tasks), len(ids))
 
         # delete
@@ -81,16 +84,19 @@ class TestPipelines(TestService):
         tasks = self.api.tasks.get_all_ex(project=project).tasks
         self.assertEqual([task], [t.id for t in tasks])
 
-
     def test_start_in_project(self):
         queue = self.api.queues.get_default().id
         task_name = "pipelines test"
         project, task = self._temp_project_and_task(name=task_name)
         # make sure that ./pipelines is added to the project name if missing
         new_project_name = f"pipelines test: {uuid4().hex}"
-        res = self.api.pipelines.check_new_run(task=task, new_project_name=new_project_name)
+        res = self.api.pipelines.check_new_run(
+            task=task, new_project_name=new_project_name
+        )
         self.assertIsNone(res.existing_project)
-        res = self.api.pipelines.start_pipeline(task=task, queue=queue, new_project_name=new_project_name)
+        res = self.api.pipelines.start_pipeline(
+            task=task, queue=queue, new_project_name=new_project_name
+        )
         expected_project_name = new_project_name + "/.pipelines/" + task_name
         self.assertEqual(expected_project_name, res.new_project.name)
         project = self.api.projects.get_by_id(project=res.new_project.id).project
@@ -98,21 +104,43 @@ class TestPipelines(TestService):
         self.assertEqual(set(project.system_tags), {"hidden", "pipeline"})
 
         # no need to create a new project
-        res = self.api.pipelines.check_new_run(task=task, new_project_name=new_project_name)
+        res = self.api.pipelines.check_new_run(
+            task=task, new_project_name=new_project_name
+        )
         self.assertEqual(expected_project_name, res.existing_project.name)
         new_pipeline_version = "1.5.3"
+        new_pipeline_name = "new name"
+        expected_project_name = new_project_name + "/.pipelines/" + new_pipeline_name
+        # cannot use name with "/"
+        with self.api.raises(errors.bad_request.ValidationError):
+            self.api.pipelines.start_pipeline(
+                task=task,
+                queue=queue,
+                new_project_name=new_project_name,
+                new_pipeline_name=new_pipeline_name + "/",
+                new_pipeline_version=new_pipeline_version,
+            )
         res = self.api.pipelines.start_pipeline(
-            task=task, queue=queue, new_project_name=new_project_name, new_pipeline_version=new_pipeline_version
+            task=task,
+            queue=queue,
+            new_project_name=new_project_name,
+            new_pipeline_name=new_pipeline_name,
+            new_pipeline_version=new_pipeline_version,
         )
         self.assertEqual(expected_project_name, res.new_project.name)
         pipeline_id = res.pipeline
         pipeline_task = self.api.tasks.get_by_id(task=pipeline_id).task
+        self.assertEqual(pipeline_task.name, new_pipeline_name)
         self.assertEqual(pipeline_task.runtime.version, new_pipeline_version)
-        self.assertEqual(pipeline_task.hyperparams.properties.version.value, new_pipeline_version)
+        self.assertEqual(
+            pipeline_task.hyperparams.properties.version.value, new_pipeline_version
+        )
 
         # cannot create a pipeline under another pipeline
         with self.api.raises(errors.bad_request.ProjectAlreadyPipeline):
-            self.api.pipelines.start_pipeline(task=task, queue=queue, new_project_name=expected_project_name)
+            self.api.pipelines.start_pipeline(
+                task=task, queue=queue, new_project_name=expected_project_name
+            )
 
     def test_start_pipeline(self):
         queue = self.api.queues.get_default().id

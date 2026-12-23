@@ -163,6 +163,8 @@ external_task_types = set(get_options(TaskType))
 
 
 class Task(AttributedDocument):
+    min_name_length = 3
+
     _field_collation_overrides = {
         "execution.parameters.": AttributedDocument._numeric_locale,
         "last_metrics.": AttributedDocument._numeric_locale,
@@ -253,7 +255,7 @@ class Task(AttributedDocument):
 
     id = StringField(primary_key=True)
     name = StrippedStringField(
-        required=True, user_set_allowed=True, sparse=False, min_length=3
+        required=True, user_set_allowed=True, sparse=False, min_length=min_name_length
     )
 
     type = StringField(required=True, choices=get_options(TaskType))
