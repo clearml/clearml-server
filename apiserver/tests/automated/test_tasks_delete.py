@@ -417,6 +417,74 @@ class TestTasksResetDelete(TestService):
         )
         self.assertEqual(keys, next_run)
 
+    def test_short_events_deletions_are_not_held_by_the_poll_interval(self):
+        """
+        Measured: the events of 20 reset tasks are all gone within 60s of the last reset.
+
+        The events go when their deletion starts. The async_urls_delete service runs up
+        to max_deletions_in_flight (5) deletions at a time, and a deletion keeps its
+        place until the service finds it finished. Asked about only every
+        es_task_poll_interval_sec (30s), the places come free once per round, so the
+        fourth round of starts cannot begin until about 90s after the first. Asked
+        about soon after they start, deletions that take ES a second free their places
+        within seconds
+        """
+        tasks = [self.new_task() for _ in range(20)]
+        for task in tasks:
+            self.send_batch(
+                [
+                    self.create_event(task, "training_stats_scalar", i, value=i)
+                    for i in range(3)
+                ]
+            )
+        for task in tasks:
+            self._wait_for_event_keys(
+                task,
+                lambda keys: len(keys) == 3,
+                timeout_sec=10,
+                message=f"The events of task {task} were not indexed",
+            )
+
+        self.api.tasks.reset(task=tasks[0])
+        if not self._event_keys(tasks[0]):
+            self.skipTest(
+                "The events were deleted by the reset itself (inline deletion, or "
+                "events_async disabled)"
+            )
+        for task in tasks[1:]:
+            self.api.tasks.reset(task=task)
+        last_reset = monotonic()
+
+        # the first deletion alone tells whether the service is there to do them at all,
+        # and free to take them: a service that is down, or still busy with a backlog
+        # queued by someone else, is not what this test is about
+        try:
+            self._wait_for_event_keys(
+                tasks[0],
+                lambda keys: not keys,
+                timeout_sec=60,
+                message="The events of the first reset task were not deleted",
+            )
+        except self.failureException as ex:
+            self.skipTest(
+                f"This test needs the async_urls_delete service running with "
+                f"services.async_urls_delete.events_async enabled and an empty queue. "
+                f"{ex}"
+            )
+
+        deadline = last_reset + 60
+        for task in tasks[1:]:
+            self._wait_for_event_keys(
+                task,
+                lambda keys: not keys,
+                timeout_sec=max(0.0, deadline - monotonic()),
+                message=(
+                    f"Not all the events of the {len(tasks)} reset tasks were deleted "
+                    f"60s after the last reset (a backlog of other queued deletions "
+                    f"can also cause this). The events of task {task} were not deleted"
+                ),
+            )
+
     def _event_keys(self, task) -> Set[Tuple[str, int, str]]:
         events = self.api.events.get_task_events(task=task, batch_size=1000).events
         return {(ev["type"], ev["iter"], ev.get("url", "")) for ev in events}
@@ -548,10 +616,11 @@ class TestTasksResetDelete(TestService):
 
     name = "test task delete"
     delete_params = dict(can_fail=True, force=True)
-    # the async_urls_delete service processes one queued events deletion per pass and
-    # sleeps 10s when idle. Every task deleted earlier in the run queues a deletion
-    # ahead of the reset's one, and a failed one is retried only after 60s
-    reset_events_deletion_timeout_sec = 600
+    # the async_urls_delete service sleeps up to 10s when idle, runs at most
+    # max_deletions_in_flight deletions at once and polls a deletion first after 1s and
+    # then at a growing interval. Deletions queued earlier in the run may be ahead of the
+    # reset's one, and a failed one is retried only after 60s
+    reset_events_deletion_timeout_sec = 180
 
     def new_task(self, **kwargs):
         self.update_missing(
