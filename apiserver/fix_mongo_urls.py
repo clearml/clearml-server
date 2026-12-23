@@ -1,4 +1,5 @@
 import logging
+import re
 from argparse import (
     ArgumentDefaultsHelpFormatter,
     ArgumentParser,
@@ -27,6 +28,8 @@ def fix_mongo_urls(
         password=password,
     )
     backend_db: Database = client.backend
+    host_source = normalise_url_prefix(host_source)
+    host_target = normalise_url_prefix(host_target)
 
     def get_updated_uri(uri: str):
         if not uri or not uri.startswith(host_source):
@@ -34,15 +37,13 @@ def fix_mongo_urls(
         relative_url = uri[len(host_source):]
         return f"{host_target.rstrip('/')}/{relative_url.lstrip('/')}"
 
-    host_source = host_source
-    host_target = host_target
     model_collection: Collection = backend_db.get_collection("model")
     if model_collection is not None:
         logging.info("Updating model uris")
         models_count = model_collection.count_documents({})
         updated_models = 0
         for model in model_collection.find(
-            {"uri": {"$regex": "^{}".format(host_source)}}, projection=["uri"]
+            {"uri": {"$regex": f"^{re.escape(host_source)}"}}, projection=["uri"]
         ):
             updated_uri = get_updated_uri(model.get("uri"))
             if updated_uri:
@@ -86,6 +87,15 @@ def normalise_host(host):
     if not host.endswith("/"):
         return host
     return host[:-1]
+
+
+def normalise_url_prefix(url: str) -> str:
+    """
+    End the prefix with exactly one slash so that it matches on a path boundary only.
+    Otherwise s3://bucket would also match s3://bucket-other and the fix would re-apply
+    to the already fixed urls when the target starts with the source
+    """
+    return url.rstrip("/") + "/"
 
 
 def main():
