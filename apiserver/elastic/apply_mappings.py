@@ -12,6 +12,7 @@ from apiserver.config_repo import  config
 from elasticsearch import Elasticsearch, exceptions
 
 from apiserver.utilities.dicts import nested_set
+from apiserver.utilities.redact import redacted_for_log
 
 logging.getLogger("elasticsearch").setLevel(logging.WARNING)
 logging.getLogger("elastic_transport").setLevel(logging.WARNING)
@@ -111,7 +112,7 @@ def parse_args():
 
 def main():
     args = parse_args()
-    print(">>>>> Applying mapping to " + str(args.hosts))
+    print(">>>>> Applying mapping to " + redacted_for_log(args.hosts))
     res = apply_mappings_to_cluster(args.hosts, args.key)
     print(res)
 
