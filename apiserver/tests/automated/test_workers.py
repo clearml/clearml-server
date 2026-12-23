@@ -16,6 +16,25 @@ class TestWorkersService(TestService):
         found = any(w for w in workers if w.id == worker)
         assert exists == found
 
+    def _check_pattern(
+        self, worker: str, pattern: str, exists: bool = True, tag: str = None
+    ):
+        """
+        Assert that worker_pattern selects (or rejects) the worker both with and without a
+        tag filter. The two go through different code paths - a redis scan glob and an
+        in-memory match over the tagged workers sets - so a pattern has to be checked
+        through both to know it behaves the same way.
+        """
+        for tags in (None, [tag] if tag else None):
+            workers = self.api.workers.get_all(
+                last_seen=100, tags=tags, worker_pattern=pattern
+            ).workers
+            found = any(w for w in workers if w.id == worker)
+            assert exists == found, (
+                f"pattern {pattern!r} with tags={tags} "
+                f"{'missed' if exists else 'wrongly matched'} worker {worker!r}"
+            )
+
     def test_workers_register(self):
         test_worker = f"test_{uuid4().hex}"
         self._check_exists(test_worker, False)
@@ -25,6 +44,9 @@ class TestWorkersService(TestService):
 
         self.api.workers.unregister(worker=test_worker)
         self._check_exists(test_worker, False)
+
+        with self.api.raises(bad_request.ValidationError):
+            self.api.workers.register(worker="w" * 1025)
 
     def test_get_count(self):
         test_workers = [f"test_{uuid4().hex}" for _ in range(2)]
@@ -83,6 +105,35 @@ class TestWorkersService(TestService):
         self._check_exists(test_worker, tags=["application", "test"])
         self._check_exists(test_worker, False, tags=["test"])
         self._check_exists(test_worker, False, tags=["-application"])
+
+    def test_worker_pattern(self):
+        suffix = uuid4().hex
+        tag = "application"
+        test_worker = f"host-1.{suffix}"
+        self.api.workers.register(worker=test_worker, tags=[tag], timeout=30)
+
+        # "*" and "?" are the wildcards
+        self._check_pattern(test_worker, test_worker, tag=tag)
+        self._check_pattern(test_worker, f"host-1.{suffix[:4]}*", tag=tag)
+        self._check_pattern(test_worker, f"*{suffix}", tag=tag)
+        self._check_pattern(test_worker, f"host-?.{suffix}", tag=tag)
+        self._check_pattern(test_worker, f"host-1{suffix}", False, tag=tag)
+
+        # everything else stands for itself, so a "." matches a dot rather than any
+        # character, and regex syntax in a pattern neither matches nor breaks the request
+        self._check_pattern(test_worker, f"host-1?{suffix}", tag=tag)
+        self._check_pattern(test_worker, f"host.1.{suffix}", False, tag=tag)
+        self._check_pattern(test_worker, f"host-1.{suffix}(", False, tag=tag)
+        self._check_pattern(test_worker, f"host-1.{suffix}[", False, tag=tag)
+
+        # many wildcards must not backtrack catastrophically: against an id made of many
+        # "a"s, "*a*a...*a*z" never matches and used to take minutes to say so
+        a_worker = f"{'a' * 40}-{suffix}"
+        self.api.workers.register(worker=a_worker, tags=[tag], timeout=30)
+        self._check_pattern(a_worker, "*a" * 20 + "*z", False, tag=tag)
+
+        with self.api.raises(bad_request.ValidationError):
+            self.api.workers.get_all(tags=[tag], worker_pattern="*" * 257)
 
     def _simulate_workers(self, start: int, with_gpu: bool = False) -> dict:
         """

@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 
+from apiserver.apierrors import errors
 from apiserver.tests.automated import TestService
 
 
@@ -53,6 +54,12 @@ class TestTasksFiltering(TestService):
             projects=[project], section=param1[0], name=param1[1], pattern="11"
         )
         self.assertEqual(res.total, 0)
+
+        # an invalid pattern is a bad request rather than a server error
+        with self.api.raises(errors.bad_request.ValidationError):
+            self.api.projects.get_hyperparam_values(
+                projects=[project], section=param1[0], name=param1[1], pattern="("
+            )
 
     def test_datetime_queries(self):
         tasks = [self.temp_task() for _ in range(5)]

@@ -7,8 +7,10 @@ from typing import (
     Tuple,
 )
 
+from pymongo.errors import ExecutionTimeout, OperationFailure
 from redis import StrictRedis
 
+from apiserver.apierrors import errors
 from apiserver.config_repo import config
 from apiserver.database.model.model import Model
 from apiserver.database.model.task.task import Task
@@ -220,7 +222,28 @@ class ProjectQueries:
             },
         ]
 
-        result = next(Task.aggregate(pipeline, collation=Task._numeric_locale), None)
+        aggregate_kwargs = {"collation": Task._numeric_locale}
+        if pattern:
+            # the pattern is a user supplied regex, so a catastrophic one must not be able
+            # to hold the shared mongo
+            aggregate_kwargs["maxTimeMS"] = config.get(
+                "services.tasks.hyperparam_values.pattern_max_time_ms", 10000
+            )
+        try:
+            result = next(Task.aggregate(pipeline, **aggregate_kwargs), None)
+        except ExecutionTimeout:
+            raise errors.bad_request.ValidationError(
+                "Search by the value pattern took too long", pattern=pattern
+            )
+        except OperationFailure as ex:
+            # mongo's own regex errors: invalid syntax (51111), an embedded null byte
+            # (51109) or a match that exceeded the PCRE match limit (51156). Anything else
+            # is a real db error
+            if ex.code not in (51109, 51111, 51156):
+                raise
+            raise errors.bad_request.ValidationError(
+                "Invalid or too complex value pattern", pattern=pattern
+            )
         if not result:
             return 0, []
 
