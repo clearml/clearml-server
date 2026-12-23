@@ -25,9 +25,47 @@ from apiserver.database.model.url_to_delete import (
     DeletionStatus,
 )
 from apiserver.database.utils import id as db_id
+from apiserver.redis_manager import redman
 
 log = config.logger(__file__)
 event_bll = EventBLL()
+
+# written by the async_urls_delete service while it runs, see
+# mark_async_delete_service_alive
+async_delete_heartbeat_key = "async_urls_delete_alive"
+_warned_queued_without_service = False
+_warned_inline_without_service = False
+
+
+def async_delete_heartbeat_ttl_sec() -> int:
+    ttl = config.get("services.async_urls_delete.heartbeat_ttl_sec", 300)
+    return ttl if ttl and ttl > 0 else 300
+
+
+def mark_async_delete_service_alive():
+    """
+    Called by the async_urls_delete service as it goes: the key expires
+    heartbeat_ttl_sec after the last call, so its absence means that no instance of the
+    service has run for that long
+    """
+    redman.connection("apiserver").set(
+        async_delete_heartbeat_key,
+        datetime.utcnow().isoformat(),
+        ex=async_delete_heartbeat_ttl_sec(),
+    )
+
+
+def async_delete_service_alive() -> bool:
+    """
+    Whether an instance of the async_urls_delete service has run recently. A redis
+    failure reads as no: the callers then fall back to what they did before the
+    heartbeat existed
+    """
+    try:
+        return bool(redman.connection("apiserver").exists(async_delete_heartbeat_key))
+    except Exception as ex:
+        log.warning(f"Failed reading the async_urls_delete heartbeat: {ex}")
+        return False
 
 
 @attr.s(auto_attribs=True)
@@ -284,14 +322,47 @@ def should_schedule_events_delete(
     the service applies.
 
     Never when the service is turned off, whichever reason applies: nothing would come
-    back for a record that no worker is going to read
+    back for a record that no worker is going to read.
+
+    The service may also be configured but not running, which the heartbeat it keeps in
+    redis tells. A large batch queued only for its size is then deleted inline, as it
+    was before: queueing it would trade a burst of load for events that stay in ES for
+    as long as the service is down. When the external artifacts are to be deleted the
+    deletion is queued all the same: the files of the entities are queued for the same
+    service in any case, so nothing is gained by deleting the events inline, and the
+    records wait for the service to start. Both cases are logged once per process
     """
+    global _warned_queued_without_service, _warned_inline_without_service
+
     if not config.get("services.async_urls_delete.enabled", True) or not config.get(
         "services.async_urls_delete.events_async", True
     ):
         return False
 
-    return delete_external_artifacts or len(entity_ids) > max_entities_per_delete
+    if delete_external_artifacts:
+        if not _warned_queued_without_service and not async_delete_service_alive():
+            _warned_queued_without_service = True
+            log.warning(
+                "The async_urls_delete service has not run for the last "
+                f"{async_delete_heartbeat_ttl_sec()}s: the events and files of the "
+                "deleted entities are queued and are removed only once it runs"
+            )
+        return True
+
+    if len(entity_ids) <= max_entities_per_delete:
+        return False
+
+    if async_delete_service_alive():
+        return True
+
+    if not _warned_inline_without_service:
+        _warned_inline_without_service = True
+        log.warning(
+            "The async_urls_delete service has not run for the last "
+            f"{async_delete_heartbeat_ttl_sec()}s: large events deletions are done "
+            "inline, without the pacing of the service, until it runs"
+        )
+    return False
 
 
 def schedule_task_events_for_delete(
