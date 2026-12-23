@@ -130,13 +130,27 @@ class QueueMetrics:
         """
         Aggregation for getting max waiting time and the corresponding queue length
         inside each date->queue bucket
+        The sort numeric types are pinned so that shards from indices created by
+        different Elastic versions produce comparable sort values. Since ES 8.19
+        'integer' fields are sorted as INT in the newly created indices and as LONG
+        in the older ones and merging top_hits across such indices fails
         """
         return {
             "top_avg_waiting": {
                 "top_hits": {
                     "sort": [
-                        {EsKeys.WAITING_TIME_FIELD: {"order": "desc"}},
-                        {EsKeys.QUEUE_LENGTH_FIELD: {"order": "desc"}},
+                        {
+                            EsKeys.WAITING_TIME_FIELD: {
+                                "order": "desc",
+                                "numeric_type": "double",
+                            }
+                        },
+                        {
+                            EsKeys.QUEUE_LENGTH_FIELD: {
+                                "order": "desc",
+                                "numeric_type": "long",
+                            }
+                        },
                     ],
                     "_source": {
                         "includes": [
