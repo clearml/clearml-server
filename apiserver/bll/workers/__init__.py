@@ -1,3 +1,4 @@
+import fnmatch
 import itertools
 import re
 from datetime import datetime, timedelta
@@ -20,6 +21,7 @@ from apiserver.apimodels.workers import (
     WorkerResponseEntry,
     QueueEntry,
     MachineStats, Resources,
+    MAX_WORKER_ID_LENGTH,
 )
 from apiserver.config_repo import config
 from apiserver.database.errors import translate_errors_context
@@ -36,8 +38,6 @@ log = config.logger(__file__)
 
 
 class WorkerBLL:
-    _key_regex_trans = str.maketrans({"*": ".*", "?": ".?"})
-
     def __init__(self, es=None, redis=None):
         self.es_client = es or es_factory.connect("workers")
         self.config = config.get("services.workers", ConfigTree())
@@ -70,8 +70,17 @@ class WorkerBLL:
         :param timeout: registration expiration timeout in seconds
         :param tags: a list of tags for this worker
         :raise bad_request.InvalidUserId: in case the calling user or company does not exist
+        :raise bad_request.ValidationError: in case the worker id is too long
         :return: worker entry instance
         """
+        # checked here rather than only in the register request, since status_report
+        # auto registers unknown workers too. Already registered workers are not
+        # registered again when they report, so they keep reporting
+        if len(worker) > MAX_WORKER_ID_LENGTH:
+            raise bad_request.ValidationError(
+                f"Worker id is longer than {MAX_WORKER_ID_LENGTH} characters"
+            )
+
         key = WorkerBLL._get_worker_key(company_id, user_id, worker)
 
         timeout = timeout or int(self.config.get("default_worker_timeout_sec", 10 * 60))
@@ -365,6 +374,24 @@ class WorkerBLL:
         """Build redis key from company, user and worker_id"""
         return f"worker_{company}_{user}_{worker_id}"
 
+    @staticmethod
+    def _translate_worker_pattern(worker_pattern: str) -> str:
+        """
+        Translate a worker key glob into a regex matching the same keys redis would match
+        for it, "*" and "?" being its only wildcards. Every other character is escaped
+        so that it stands for itself: worker ids are hostname-shaped, so a pattern carrying a
+        "." used to match any character there instead of a dot, and one carrying an
+        unbalanced "(" or "[" failed to compile at all.
+        fnmatch compiles every "*" but the last into an atomic group, which avoids
+        catastrophic backtracking on patterns with many wildcards; "[" is passed as a
+        literal since fnmatch would read it as a character class.
+        :param worker_pattern: worker key glob with "*" and "?" as its only wildcards
+        :return: regex source matching the keys the glob describes, anchored at the end.
+            Use it with match() so that it is anchored at the start as well, as the redis
+            glob is
+        """
+        return fnmatch.translate(worker_pattern.replace("[", "[[]"))
+
     def _get_worker(self, company_id: str, user_id: str, worker: str) -> WorkerEntry:
         """
         Get a worker entry for the provided worker ID. The entry is loaded from Redis
@@ -396,6 +423,8 @@ class WorkerBLL:
         if config.get("apiserver.workers.auto_register", False):
             try:
                 return self.register_worker(company_id, user_id, worker)
+            except bad_request.ValidationError:
+                raise
             except Exception:
                 log.error(
                     "Failed auto registration of {} for company {}".format(
@@ -448,7 +477,15 @@ class WorkerBLL:
         worker_pattern: str = None,
     ) -> Sequence[bytes]:
         if not (user_tags or system_tags):
-            match = self._get_worker_key(company, user, worker_pattern or "*")
+            # redis glob reads "[" as a character class and a backslash as an escape,
+            # while "*" and "?" are the pattern's only wildcards: escape both so that
+            # they stand for themselves, as they do on the tag path
+            pattern = (
+                worker_pattern.replace("\\", "\\\\").replace("[", "\\[")
+                if worker_pattern
+                else "*"
+            )
+            match = self._get_worker_key(company, user, pattern)
             return list(self.redis.scan_iter(match))
 
         def filter_by_user_and_pattern(in_keys: Set[bytes]) -> Set[bytes]:
@@ -457,11 +494,14 @@ class WorkerBLL:
                 in_keys = {k for k in in_keys if user_bytes in k}
 
             if worker_pattern:
-                worker_pattern_bytes = (
-                    f"{worker_pattern.translate(self._key_regex_trans)}$".encode()
+                # match the whole key with the glob the redis scan path uses, so that
+                # both paths select the same workers
+                regex = re.compile(
+                    self._translate_worker_pattern(
+                        self._get_worker_key(company, user, worker_pattern)
+                    ).encode()
                 )
-                regex = re.compile(worker_pattern_bytes)
-                in_keys = {k for k in in_keys if regex.search(k)}
+                in_keys = {k for k in in_keys if regex.match(k)}
 
             return in_keys
 

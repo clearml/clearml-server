@@ -16,6 +16,14 @@ from apiserver.apimodels import ListField, EnumField, JsonSerializableMixin, Act
 from apiserver.config_repo import config
 
 
+# worker ids are hostname-shaped. A longer one only makes matching a worker_pattern
+# against it expensive
+MAX_WORKER_ID_LENGTH = 1024
+# a longer worker_pattern only makes the glob matching (redis SCAN MATCH or the tag
+# path's regex) expensive
+MAX_WORKER_PATTERN_LENGTH = 256
+
+
 class WorkerRequest(Base):
     worker = StringField(required=True)
     tags = ListField(str)
@@ -26,6 +34,12 @@ class Resources(Base):
     gpu_usage = FloatField()
 
 class RegisterRequest(WorkerRequest):
+    # capped on registration only (here and for auto registration in WorkerBLL), so
+    # that already registered workers keep reporting
+    worker = StringField(
+        required=True,
+        validators=[validators.Length(maximum_value=MAX_WORKER_ID_LENGTH)],
+    )
     timeout = IntField(
         default=int(config.get("services.workers.default_worker_timeout_sec", 10 * 60))
     )
@@ -105,7 +119,11 @@ class GetAllRequest(Base):
     last_seen = IntField(default=3600)
     tags = ListField(str)
     system_tags = ListField(str)
-    worker_pattern = StringField()
+    # nullable so that the Length validator is not run against an omitted pattern
+    worker_pattern = StringField(
+        nullable=True,
+        validators=[validators.Length(maximum_value=MAX_WORKER_PATTERN_LENGTH)],
+    )
 
 
 class GetAllResponse(Base):
